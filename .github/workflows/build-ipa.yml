@@ -8,7 +8,7 @@ on:
 jobs:
   test-and-build-ipa:
     name: Test Core & Build Unsigned iOS IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -20,6 +20,8 @@ jobs:
           xcrun simctl list devices available | head -n 20
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
       - name: Generate Xcode project

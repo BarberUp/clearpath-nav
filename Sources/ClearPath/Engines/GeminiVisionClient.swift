@@ -25,9 +25,9 @@ enum GeminiError: LocalizedError {
 }
 
 /// Lightweight native URLSession client for Google Gemini Vision (`generativelanguage.googleapis.com`).
-/// - Disables thinking (`thinkingBudget: 0`) where supported for sub-second latency and retries cleanly without it if unsupported.
-/// - Filters out internal `"thought": true` parts so only final spoken answers are read aloud.
-/// - Automatically falls back across active Flash models / discovers available Flash models on 404.
+/// - Uses standard TCP/HTTP2 (`assumesHTTP3Capable = false`) to avoid iOS QUIC/UDP timeout stalls on routers/VPNs.
+/// - Passes API key via `x-goog-api-key` header.
+/// - Discovers active Flash models via `GET /v1beta/models` during Test Connection and on 404 fallback.
 final class GeminiVisionClient {
     static let defaultModel = "gemini-2.5-flash"
     static let fallbackModels = [
@@ -41,9 +41,10 @@ final class GeminiVisionClient {
     private let session: URLSession
 
     init() {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 18
-        config.timeoutIntervalForResource = 25
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 35
+        config.timeoutIntervalForResource = 50
+        config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
     }
 
@@ -67,7 +68,6 @@ final class GeminiVisionClient {
         !apiKey.isEmpty
     }
 
-    /// Single-Tap mode: concise vivid description of the central object + structured label & hardness.
     func describeCentralObject(
         jpegData: Data,
         snapshot: SpatialSnapshot
@@ -118,7 +118,6 @@ final class GeminiVisionClient {
         return GeminiObjectResult(spokenDescription: cleaned, shortLabel: nil, hardness: nil)
     }
 
-    /// Long-Press mode: detailed movement-focused description emphasizing hallways, doors, obstacles, and prominent smaller items.
     func describeSceneForMovement(
         jpegData: Data,
         snapshot: SpatialSnapshot
@@ -171,13 +170,28 @@ final class GeminiVisionClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Lightweight two-step diagnostic test:
+    /// 1. Queries `GET /v1beta/models` to verify network + API key and discover active Flash models.
+    /// 2. Sends one tiny generation ping to the verified model.
     func testConnection() async throws -> String {
         let key = apiKey
         guard !key.isEmpty else { throw GeminiError.missingAPIKey }
 
-        let response = try await generateWithFallback(
+        // Step 1: Discover active flash models for this exact key (fast GET).
+        let discovered = try await listAvailableFlashModels(apiKey: key)
+        if !discovered.isEmpty, !discovered.contains(selectedModel) {
+            if let preferred = discovered.first(where: { $0.contains("2.5-flash") && !$0.contains("lite") })
+                ?? discovered.first(where: { $0.contains("flash") && !$0.contains("lite") })
+                ?? discovered.last {
+                selectedModel = preferred
+            }
+        }
+
+        // Step 2: Run a quick generation ping on the verified model.
+        let response = try await callWithThinkingRetry(
+            model: selectedModel,
             apiKey: key,
-            prompt: "Reply with just the two words: Gemini ready.",
+            prompt: "Reply with just: Gemini ready.",
             jpegData: nil,
             jsonMode: false,
             maxOutputTokens: 256
@@ -217,7 +231,6 @@ final class GeminiVisionClient {
                 lastError = err
                 if case .apiError(let code, let msg) = err {
                     let lower = msg.lowercased()
-                    // Try next model if this model ID isn't found or isn't supported for this key.
                     if code == 404 || lower.contains("not found") || lower.contains("not supported") {
                         continue
                     }
@@ -229,8 +242,7 @@ final class GeminiVisionClient {
             }
         }
 
-        // Last resort: query /v1beta/models to auto-discover an active flash model for this API key.
-        if let discovered = try? await discoverAvailableFlashModel(apiKey: apiKey) {
+        if let discovered = try? await listAvailableFlashModels(apiKey: apiKey).last {
             selectedModel = discovered
             return try await callWithThinkingRetry(
                 model: discovered,
@@ -245,8 +257,6 @@ final class GeminiVisionClient {
         throw lastError
     }
 
-    /// Tries disabling thinking first (`thinkingBudget: 0`) for fast sub-second latency;
-    /// if the model rejects `thinkingConfig` with HTTP 400, immediately retries without it.
     private func callWithThinkingRetry(
         model: String,
         apiKey: String,
@@ -283,6 +293,13 @@ final class GeminiVisionClient {
         }
     }
 
+    private func makeBaseRequest(url: URL, apiKey: String) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35)
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        request.assumesHTTP3Capable = false
+        return request
+    }
+
     private func callGenerateContent(
         model: String,
         apiKey: String,
@@ -293,7 +310,7 @@ final class GeminiVisionClient {
         disableThinking: Bool
     ) async throws -> String {
         let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(cleanModel):generateContent?key=\(apiKey)") else {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(cleanModel):generateContent") else {
             throw GeminiError.invalidResponse(detail: "Bad URL")
         }
 
@@ -323,7 +340,7 @@ final class GeminiVisionClient {
             "generationConfig": generationConfig
         ]
 
-        var request = URLRequest(url: url)
+        var request = makeBaseRequest(url: url, apiKey: apiKey)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -350,7 +367,6 @@ final class GeminiVisionClient {
             throw GeminiError.invalidResponse(detail: "Empty content (finishReason: \(finishReason))")
         }
 
-        // Skip internal thought parts (`"thought": true`) so only the actual spoken answer is extracted.
         let answerTexts = respParts.compactMap { part -> String? in
             if (part["thought"] as? Bool) == true { return nil }
             return part["text"] as? String
@@ -362,15 +378,24 @@ final class GeminiVisionClient {
         return combined
     }
 
-    private func discoverAvailableFlashModel(apiKey: String) async throws -> String? {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(apiKey)") else {
-            return nil
+    private func listAvailableFlashModels(apiKey: String) async throws -> [String] {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models") else {
+            throw GeminiError.invalidResponse(detail: "Bad models URL")
         }
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode),
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        var request = makeBaseRequest(url: url, apiKey: apiKey)
+        request.httpMethod = "GET"
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw GeminiError.invalidResponse(detail: "Non-HTTP response from /models")
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            let errMsg = extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw GeminiError.apiError(statusCode: http.statusCode, message: errMsg)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let models = json["models"] as? [[String: Any]] else {
-            return nil
+            return []
         }
 
         let validNames: [String] = models.compactMap { item in
@@ -387,7 +412,7 @@ final class GeminiVisionClient {
             return short
         }
 
-        return validNames.sorted().last
+        return validNames.sorted()
     }
 
     private func parseObjectJSON(_ raw: String) -> GeminiObjectResult? {

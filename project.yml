@@ -1,0 +1,82 @@
+name: ClearPath
+options:
+  bundleIdPrefix: com.clearpath
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    ENABLE_BITCODE: NO
+
+targets:
+  ClearPathCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/ClearPathCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.core
+        MACH_O_TYPE: staticlib
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+
+  ClearPath:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/ClearPath
+        excludes:
+          - Info.plist
+    dependencies:
+      - target: ClearPathCore
+        embed: false
+    info:
+      path: Sources/ClearPath/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.navigator
+        PRODUCT_NAME: ClearPath
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: Sources/ClearPath/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_EMIT_LOC_STRINGS: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+
+  ClearPathCoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/ClearPathCoreTests
+    dependencies:
+      - target: ClearPathCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.coretests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+
+schemes:
+  ClearPath:
+    build:
+      targets:
+        ClearPath: all
+        ClearPathCore: all
+        ClearPathCoreTests: [test]
+    test:
+      targets:
+        - ClearPathCoreTests

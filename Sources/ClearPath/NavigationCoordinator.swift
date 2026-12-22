@@ -193,9 +193,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
                 floorY: floorY,
                 hardnessForPoint: { [weak self] pt in
                     guard let self else { return .unknown }
-                    if let mapped = self.mapStore.lookupObject(near: pt, maxHorizontalRadius: 0.55) {
-                        return mapped.hardness
-                    }
                     let meshKind = self.meshTracker.lookupSurface(near: pt, maxRadiusMeters: 0.40)
                     return self.visionRecognizer.lookupIdentity(near: pt, meshKind: meshKind, timestamp: timestamp).hardness
                 }

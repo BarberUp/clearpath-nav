@@ -313,7 +313,7 @@ final class VisionObjectRecognizer {
         timestamp: TimeInterval,
         onNewIdentity: ((SIMD3<Float>, ObjectIdentity) -> Void)? = nil
     ) {
-        // 1. Refresh center visual feature print (~1.5 Hz) so swipe-down corrections immediately have the object's look.
+        // 1. Refresh center visual feature print (~1.2 Hz) and return early so at most one heavy Vision request runs per frame.
         if timestamp - lastFeaturePrintTime >= featurePrintInterval {
             lastFeaturePrintTime = timestamp
             let fpRequest = VNGenerateImageFeaturePrintRequest()
@@ -325,6 +325,7 @@ final class VisionObjectRecognizer {
                 latestCenterFeaturePrint = fp
                 lock.unlock()
             }
+            return
         }
 
         // 2. Classify the closest active non-person obstacle (~3.5 Hz).

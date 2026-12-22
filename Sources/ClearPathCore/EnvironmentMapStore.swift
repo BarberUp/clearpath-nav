@@ -109,7 +109,7 @@ public final class EnvironmentMapStore {
         let hits: Int
     }
 
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var cells: [MapCellKey: CellRecord] = [:]
     private var pathPoints: [SIMD2<Float>] = []
     private var objects: [MappedObject] = []
@@ -192,7 +192,17 @@ public final class EnvironmentMapStore {
                 }
             } else if height >= 0.20 && height <= 1.95 {
                 // Solid body-height obstacle -> mark occupied with material kind.
-                let hardness = hardnessForPoint?(pt) ?? .unknown
+                // Check already-locked map objects first before calling external fallback.
+                var hardness: SurfaceHardness = .unknown
+                for obj in objects where obj.isUserCorrected {
+                    if hypot(obj.x - pt.x, obj.z - pt.z) <= 0.55 {
+                        hardness = obj.hardness
+                        break
+                    }
+                }
+                if hardness == .unknown {
+                    hardness = hardnessForPoint?(pt) ?? .unknown
+                }
                 let mappedKind: CellKind
                 switch hardness {
                 case .hard: mappedKind = .hard

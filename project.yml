@@ -66,9 +66,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.coretests
         GENERATE_INFOPLIST_FILE: YES
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGNING_REQUIRED: NO
-        CODE_SIGN_IDENTITY: ""
 
 schemes:
   ClearPath:

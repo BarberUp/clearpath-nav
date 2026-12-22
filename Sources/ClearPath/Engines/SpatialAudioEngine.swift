@@ -196,7 +196,7 @@ final class SpatialAudioEngine: NSObject {
         guard reading.distanceMeters <= sideRange, reading.proximity != .clear else { return }
 
         // Keep peripheral pings calmer so straight-ahead frequency remains crystal clear.
-        let u = max(0.0, min(1.0, Double((reading.distanceMeters - 0.35) / Double(sideRange - 0.35))))
+        let u = max(0.0, min(1.0, Double(reading.distanceMeters - 0.35) / Double(sideRange - 0.35)))
         let stagger: TimeInterval = (zone == .left) ? 0.04 : 0.11
         let interval = 0.38 + 0.55 * u + stagger
 

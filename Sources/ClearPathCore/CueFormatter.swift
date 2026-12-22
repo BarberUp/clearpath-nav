@@ -24,6 +24,23 @@ public enum CueFormatter {
         return String(format: "%.1f meters", rounded)
     }
 
+    public static func describedObject(_ reading: SectorReading) -> String {
+        if reading.surfaceKind == .person || reading.hardness == .person {
+            return "person"
+        }
+        let noun = reading.surfaceKind.spokenNoun
+        switch reading.hardness {
+        case .soft:
+            return "soft \(noun)"
+        case .hard:
+            return reading.surfaceKind == .unknown ? "hard object" : noun
+        case .person:
+            return "person"
+        case .unknown:
+            return noun
+        }
+    }
+
     /// On-demand scene readout when the user taps the screen.
     public static func describeScene(_ snapshot: SpatialSnapshot) -> String {
         if !snapshot.trackingGood {
@@ -49,20 +66,28 @@ public enum CueFormatter {
         if center.proximity == .clear {
             parts.append("Clear straight ahead for \(formattedMeters(center.distanceMeters)).")
         } else {
-            let noun = center.surfaceKind.spokenNoun.capitalized
-            parts.append("\(noun) ahead at \(formattedMeters(center.distanceMeters)).")
+            let label = describedObject(center)
+            parts.append("\(label.prefix(1).uppercased() + label.dropFirst()) ahead at \(formattedMeters(center.distanceMeters)).")
+        }
+
+        // Explicitly announce a nearby person if not already the center object.
+        if let person = snapshot.nearestPerson,
+           person.distanceMeters <= 3.0,
+           center.surfaceKind != .person {
+            parts.append("Person \(directionPhrase(azimuthRadians: person.azimuthRadians)) at \(formattedMeters(person.distanceMeters)).")
         }
 
         // Mention closest side obstacle if within caution range.
         let left = snapshot.sectors[Sector.left.rawValue]
         let right = snapshot.sectors[Sector.right.rawValue]
-        if left.proximity >= .caution && left.distanceMeters <= right.distanceMeters {
-            parts.append("\(left.surfaceKind.spokenNoun.capitalized) on your left at \(formattedMeters(left.distanceMeters)).")
-        } else if right.proximity >= .caution {
-            parts.append("\(right.surfaceKind.spokenNoun.capitalized) on your right at \(formattedMeters(right.distanceMeters)).")
+        if left.proximity >= .caution && left.distanceMeters <= right.distanceMeters && left.surfaceKind != .person {
+            let label = describedObject(left)
+            parts.append("\(label.prefix(1).uppercased() + label.dropFirst()) on your left at \(formattedMeters(left.distanceMeters)).")
+        } else if right.proximity >= .caution && right.surfaceKind != .person {
+            let label = describedObject(right)
+            parts.append("\(label.prefix(1).uppercased() + label.dropFirst()) on your right at \(formattedMeters(right.distanceMeters)).")
         }
 
-        // Suggest clearest heading if straight ahead is blocked.
         if center.proximity >= .caution,
            let openAz = snapshot.clearestHeadingAzimuthRadians,
            snapshot.clearestHeadingDistanceMeters > center.distanceMeters + 0.55 {
@@ -72,7 +97,8 @@ public enum CueFormatter {
         return parts.joined(separator: " ")
     }
 
-    /// Automatic high-priority callout for hazards or blocked center path.
+    /// Automatic high-priority callout when voice mode is enabled.
+    /// Kept intentionally quiet for indoor spaces: only alerts on real hazards or very close stops.
     public static func automaticAlert(_ snapshot: SpatialSnapshot) -> (text: String, urgent: Bool)? {
         guard snapshot.trackingGood else { return nil }
 
@@ -82,34 +108,23 @@ public enum CueFormatter {
 
         let center = snapshot.sectors[Sector.center.rawValue]
         if center.proximity == .stop {
-            let noun = center.surfaceKind.spokenNoun
+            let label = describedObject(center)
+            let capLabel = label.prefix(1).uppercased() + label.dropFirst()
             if let openAz = snapshot.clearestHeadingAzimuthRadians,
                snapshot.clearestHeadingDistanceMeters >= 1.5,
                abs(openAz) > 10.0 * .pi / 180.0 {
-                return ("Stop. \(noun.capitalized) ahead. Clear \(directionPhrase(azimuthRadians: openAz)).", true)
+                return ("Stop. \(capLabel) ahead. Clear \(directionPhrase(azimuthRadians: openAz)).", true)
             }
-            return ("Stop. \(noun.capitalized) ahead.", true)
+            return ("Stop. \(capLabel) ahead.", true)
+        }
+
+        // Calmly notify about a person directly ahead within ~1.6m.
+        if center.surfaceKind == .person && center.distanceMeters <= 1.6 {
+            return ("Person ahead.", false)
         }
 
         if snapshot.stepUpDetected {
             return ("Step ahead.", false)
-        }
-
-        if center.proximity == .caution {
-            let noun = center.surfaceKind.spokenNoun
-            if let openAz = snapshot.clearestHeadingAzimuthRadians,
-               snapshot.clearestHeadingDistanceMeters > center.distanceMeters + 0.7,
-               abs(openAz) > 10.0 * .pi / 180.0 {
-                return ("\(noun.capitalized) ahead, open \(directionPhrase(azimuthRadians: openAz)).", false)
-            }
-            return ("\(noun.capitalized) ahead.", false)
-        }
-
-        if snapshot.tiltStatus == .tooHigh {
-            return ("Tilt phone slightly down.", false)
-        }
-        if snapshot.tiltStatus == .tooLow {
-            return ("Tilt phone up slightly.", false)
         }
 
         return nil

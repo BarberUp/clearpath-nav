@@ -19,7 +19,7 @@ struct ContentView: View {
                     hazardHeadline
 
                     RadarView(snapshot: coordinator.snapshot, isPaused: coordinator.isPaused)
-                        .frame(maxHeight: 280)
+                        .frame(maxHeight: 270)
 
                     sectorStrip
 
@@ -78,7 +78,11 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showGuideSheet) {
-            EyesClosedGuideSheet()
+            EyesClosedGuideSheet(
+                onPreviewTone: { hardness, azimuth in
+                    coordinator.previewTone(hardness: hardness, azimuthRadians: azimuth)
+                }
+            )
         }
     }
 
@@ -89,11 +93,17 @@ struct ContentView: View {
         if coordinator.snapshot.dropOff == .confirmed {
             return Color(red: 0.35, green: 0.04, blue: 0.06)
         }
+        if coordinator.snapshot.nearestHardness == .person && coordinator.snapshot.nearestProximity >= .caution {
+            return Color(red: 0.04, green: 0.16, blue: 0.24)
+        }
+        if coordinator.snapshot.nearestHardness == .soft && coordinator.snapshot.nearestProximity >= .caution {
+            return Color(red: 0.14, green: 0.07, blue: 0.22)
+        }
         switch coordinator.snapshot.nearestProximity {
         case .stop:
             return Color(red: 0.28, green: 0.05, blue: 0.06)
         case .caution:
-            return Color(red: 0.22, green: 0.13, blue: 0.03)
+            return Color(red: 0.20, green: 0.12, blue: 0.03)
         case .notice, .clear:
             return Color(red: 0.05, green: 0.07, blue: 0.10)
         }
@@ -118,7 +128,7 @@ struct ContentView: View {
                     .font(.title2)
                     .foregroundStyle(.white.opacity(0.85))
             }
-            .accessibilityLabel("Usage and safety guide")
+            .accessibilityLabel("Usage guide and tone tester")
         }
     }
 
@@ -137,33 +147,86 @@ struct ContentView: View {
                     .font(.system(size: 34, weight: .heavy, design: .rounded))
                     .foregroundStyle(.red)
             } else {
-                Text(distanceDisplay(coordinator.snapshot.centerDistanceMeters))
-                    .font(.system(size: 46, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(colorFor(coordinator.snapshot.sectors[Sector.center.rawValue].proximity))
-
                 let center = coordinator.snapshot.sectors[Sector.center.rawValue]
-                Text(center.proximity == .clear
-                     ? "Clear ahead"
-                     : "\(center.surfaceKind.spokenNoun.capitalized) ahead")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                Text(distanceDisplay(center.distanceMeters))
+                    .font(.system(size: 46, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(colorFor(reading: center))
+
+                HStack(spacing: 8) {
+                    if center.proximity == .clear {
+                        Text("Clear ahead")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                    } else {
+                        let desc = CueFormatter.describedObject(center)
+                        Text("\(desc.prefix(1).uppercased() + desc.dropFirst()) ahead")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+
+                        hardnessBadge(center.hardness)
+                    }
+                }
+
+                if let person = coordinator.snapshot.nearestPerson,
+                   person.distanceMeters <= 3.5,
+                   center.surfaceKind != .person {
+                    Label(
+                        "Person \(CueFormatter.directionPhrase(azimuthRadians: person.azimuthRadians)) · \(String(format: "%.1fm", person.distanceMeters))",
+                        systemImage: "figure.stand"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.cyan)
+                    .padding(.top, 2)
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func hardnessBadge(_ hardness: SurfaceHardness) -> some View {
+        switch hardness {
+        case .person:
+            Label("Person", systemImage: "figure.stand")
+                .font(.caption.bold())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.cyan.opacity(0.25), in: Capsule())
+                .foregroundStyle(.cyan)
+        case .soft:
+            Text("SOFT")
+                .font(.caption2.bold())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.purple.opacity(0.35), in: Capsule())
+                .foregroundStyle(.purple)
+        case .hard:
+            Text("HARD")
+                .font(.caption2.bold())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.30), in: Capsule())
+                .foregroundStyle(.orange)
+        case .unknown:
+            EmptyView()
         }
     }
 
     private var sectorStrip: some View {
         HStack(spacing: 8) {
             ForEach(coordinator.snapshot.sectors) { reading in
-                VStack(spacing: 3) {
+                VStack(spacing: 2) {
                     Text(shortSectorLabel(reading.sector))
                         .font(.caption2.bold())
                         .foregroundStyle(.white.opacity(0.65))
                     Text(reading.distanceMeters >= 4.0 ? "4m+" : String(format: "%.1fm", reading.distanceMeters))
                         .font(.caption.monospacedDigit().bold())
-                        .foregroundStyle(colorFor(reading.proximity))
+                        .foregroundStyle(colorFor(reading: reading))
+                    Text(shortHardnessTag(reading))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(tagColor(reading))
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .padding(.vertical, 7)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
         }
@@ -227,8 +290,33 @@ struct ContentView: View {
         }
     }
 
-    private func colorFor(_ level: ProximityLevel) -> Color {
-        switch level {
+    private func shortHardnessTag(_ reading: SectorReading) -> String {
+        guard reading.proximity != .clear else { return "·" }
+        switch reading.hardness {
+        case .person: return "PERSON"
+        case .soft: return "SOFT"
+        case .hard: return "HARD"
+        case .unknown: return "OBJ"
+        }
+    }
+
+    private func tagColor(_ reading: SectorReading) -> Color {
+        guard reading.proximity != .clear else { return .white.opacity(0.25) }
+        switch reading.hardness {
+        case .person: return .cyan
+        case .soft: return .purple
+        case .hard: return .orange
+        case .unknown: return .white.opacity(0.6)
+        }
+    }
+
+    private func colorFor(reading: SectorReading) -> Color {
+        if reading.proximity == .clear { return .green }
+        if reading.hardness == .person { return .cyan }
+        if reading.hardness == .soft {
+            return reading.proximity == .stop ? .pink : .purple
+        }
+        switch reading.proximity {
         case .clear: return .green
         case .notice: return .yellow
         case .caution: return .orange
@@ -239,31 +327,49 @@ struct ContentView: View {
 
 private struct EyesClosedGuideSheet: View {
     @Environment(\.dismiss) private var dismiss
+    let onPreviewTone: (SurfaceHardness, Float) -> Void
 
     var body: some View {
         NavigationStack {
             List {
-                Section("How to Hold Your iPhone 13 Pro") {
-                    Text("Hold the phone upright (portrait) around chest or waist height, tilted slightly downward (~15°). Aiming slightly down lets LiDAR see both walls/doorways and low furniture or descending stairs.")
-                    Text("For best 3D spatial sonar, wear AirPods or stereo headphones so left/right obstacles sound like they are coming from their real direction.")
+                Section("Test Stereo Tones (Wear Headphones)") {
+                    Button {
+                        onPreviewTone(.hard, -0.55)
+                    } label: {
+                        Label("Hard Object (Left Ear) — Crisp knock", systemImage: "square.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Button {
+                        onPreviewTone(.soft, 0.55)
+                    } label: {
+                        Label("Soft Object (Right Ear) — Warm low hum", systemImage: "cloud.fill")
+                            .foregroundStyle(.purple)
+                    }
+                    Button {
+                        onPreviewTone(.person, 0.0)
+                    } label: {
+                        Label("Person (Center) — Two-note musical chime", systemImage: "figure.stand")
+                            .foregroundStyle(.cyan)
+                    }
+                }
+
+                Section("Feedback Modes (Swipe Left / Right)") {
+                    LabeledContent("Sonar Only", value: "Pure 3D stereo pings, no voice/haptics")
+                    LabeledContent("Sonar & Haptics", value: "3D pings + vibrations, no voice")
+                    LabeledContent("Sonar, Haptics & Voice", value: "All cues (calm indoor alerts)")
+                    LabeledContent("Haptics Only", value: "Silent tactile mode")
+                    LabeledContent("Voice Assistant", value: "Spoken alerts only")
                 }
 
                 Section("Eyes-Closed Gestures (Anywhere on Screen)") {
                     LabeledContent("Single Tap", value: "Describe what's ahead + open-path chime")
                     LabeledContent("Double Tap", value: "Pause / Resume")
-                    LabeledContent("Swipe Left / Right", value: "Switch audio & haptic mode")
+                    LabeledContent("Swipe Left / Right", value: "Switch feedback mode")
                     LabeledContent("Long Press", value: "Recalibrate floor height")
                 }
 
-                Section("Audio & Haptic Language") {
-                    Text("Sonar pings stay silent when clear (> 2.3m), begin gently at 2.3m, and speed up & rise in pitch as you get closer.")
-                    Text("Stop (< 0.75m): Sharp double haptic knock + rapid high ping.")
-                    Text("Drop-off / Stairs Down: Urgent triple descending vibration + high-to-low warning chime.")
-                    Text("Open-Path Chime (on tap): Ascending chord placed toward the clearest direction.")
-                }
-
-                Section("Safety Limitations") {
-                    Text("Start slowly in a familiar room. LiDAR can miss clear glass, mirrors, very dark/matte black surfaces, thin chair legs, and hanging obstacles outside the camera's field of view. Do not rely on this prototype as a substitute for a white cane or guide dog.")
+                Section("How to Hold & Safety") {
+                    Text("Hold the iPhone upright (portrait) around chest height, tilted ~15° downward. LiDAR can miss clear glass, mirrors, very thin chair legs, and matte-black surfaces—walk slowly and prioritize safety.")
                 }
             }
             .navigationTitle("ClearPath Guide")

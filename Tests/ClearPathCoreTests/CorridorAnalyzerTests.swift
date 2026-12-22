@@ -12,12 +12,28 @@ final class CorridorAnalyzerTests: XCTestCase {
         )
     }
 
+    private func makePortraitCameraTransform(cameraY: Float = 1.2) -> simd_float4x4 {
+        simd_float4x4(columns: (
+            SIMD4<Float>(0, -1, 0, 0),     // cam +X -> world -Y
+            SIMD4<Float>(1, 0, 0, 0),      // cam +Y -> world +X
+            SIMD4<Float>(0, 0, 1, 0),      // cam +Z -> world +Z (so cam -Z -> world -Z)
+            SIMD4<Float>(0, cameraY, 0, 1) // camera position
+        ))
+    }
+
+    private func makeIntrinsics() -> simd_float3x3 {
+        simd_float3x3(columns: (
+            SIMD3<Float>(1000, 0, 0),
+            SIMD3<Float>(0, 1000, 0),
+            SIMD3<Float>(960, 720, 1)
+        ))
+    }
+
     func testFloorPointsAreRejectedAsObstacles() {
         let analyzer = CorridorAnalyzer()
         analyzer.updateFloorPlaneY(0.0)
         let basis = makeLevelBasis(cameraY: 1.2)
 
-        // Generate a dense flat floor at y = 0.0 from 0.5m to 3.5m ahead.
         var points: [SIMD3<Float>] = []
         for z in stride(from: Float(-0.5), through: Float(-3.5), by: -0.1) {
             for x in stride(from: Float(-1.0), through: Float(1.0), by: 0.1) {
@@ -37,10 +53,9 @@ final class CorridorAnalyzerTests: XCTestCase {
         let basis = makeLevelBasis(cameraY: 1.2)
 
         var points: [SIMD3<Float>] = []
-        // Wall blocking left and center at 0.65m ahead (x from -0.8m to +0.15m, height 0.3m to 1.8m).
         for x in stride(from: Float(-0.8), through: Float(0.15), by: 0.08) {
             for y in stride(from: Float(0.3), through: Float(1.8), by: 0.15) {
-                points.append(SIMD3<Float>(x, y, -0.65))
+                points.append(SIMD3<Float>(x, y, -0.60))
             }
         }
 
@@ -53,9 +68,9 @@ final class CorridorAnalyzerTests: XCTestCase {
 
         XCTAssertEqual(snap.sectors[Sector.center.rawValue].proximity, .stop)
         XCTAssertEqual(snap.nearestSurface, .wall)
-        XCTAssertLessThan(snap.centerDistanceMeters, 0.75)
+        XCTAssertEqual(snap.nearestHardness, .hard)
+        XCTAssertLessThan(snap.centerDistanceMeters, 0.70)
 
-        // Open path should point to the right (positive azimuth).
         let openAz = try? XCTUnwrap(snap.clearestHeadingAzimuthRadians)
         XCTAssertNotNil(openAz)
         if let az = openAz {
@@ -72,7 +87,6 @@ final class CorridorAnalyzerTests: XCTestCase {
         analyzer.updateFloorPlaneY(0.0)
         let basis = makeLevelBasis(cameraY: 1.2)
 
-        // Points 0.40m below the known floor plane directly ahead (stairs going down).
         var dropPoints: [SIMD3<Float>] = []
         for x in stride(from: Float(-0.3), through: Float(0.3), by: 0.1) {
             for z in stride(from: Float(-1.0), through: Float(-1.6), by: -0.15) {
@@ -89,23 +103,10 @@ final class CorridorAnalyzerTests: XCTestCase {
         XCTAssertEqual(s3.dropOff, .confirmed)
     }
 
-    func testPortraitCameraUnprojectionMapsRightAndUpCorrectly() {
-        // Construct a camera transform representing an iPhone held upright in portrait facing -Z:
-        // ARKit landscape-right +X points down (-Y_world), +Y points right (+X_world), -Z points forward (-Z_world).
-        let camTransform = simd_float4x4(columns: (
-            SIMD4<Float>(0, -1, 0, 0), // cam +X -> world -Y
-            SIMD4<Float>(1, 0, 0, 0),  // cam +Y -> world +X
-            SIMD4<Float>(0, 0, 1, 0),  // cam +Z -> world +Z (so cam -Z -> world -Z)
-            SIMD4<Float>(0, 1.2, 0, 1) // camera at y = 1.2m
-        ))
+    func testPortraitCameraUnprojectionAndProjectionRoundTrip() {
+        let camTransform = makePortraitCameraTransform(cameraY: 1.2)
+        let intrinsics = makeIntrinsics()
 
-        let intrinsics = simd_float3x3(columns: (
-            SIMD3<Float>(1000, 0, 0),
-            SIMD3<Float>(0, 1000, 0),
-            SIMD3<Float>(960, 720, 1)
-        ))
-
-        // Center pixel at 2.0m depth -> straight ahead at (0, 1.2, -2.0)
         let centerPt = CorridorAnalyzer.unprojectDepthPixel(
             du: 128, dv: 96,
             depthWidth: 256, depthHeight: 192,
@@ -128,11 +129,82 @@ final class CorridorAnalyzerTests: XCTestCase {
             cameraTransform: camTransform
         )
         XCTAssertGreaterThan(rightPt.x, 0.5)
+
+        // Project rightPt back into upright portrait Vision normalized coords: vx should be > 0.7 (right side).
+        let proj = CorridorAnalyzer.worldPointToPortraitNormalized(
+            worldPoint: rightPt,
+            imageWidth: 1920,
+            imageHeight: 1440,
+            intrinsics: intrinsics,
+            cameraTransform: camTransform
+        )
+        XCTAssertNotNil(proj)
+        if let norm = proj {
+            XCTAssertGreaterThan(norm.vx, 0.75)
+            XCTAssertEqual(norm.vy, 0.5, accuracy: 0.05)
+        }
+    }
+
+    func testPortraitNormalizedToDepthPixelCorners() {
+        // Portrait top-left (vx = 0, vy = 1) -> du = 0 (top), dv = 191 (left)
+        let tl = CorridorAnalyzer.portraitNormalizedToDepthPixel(vx: 0, vy: 1, depthWidth: 256, depthHeight: 192)
+        XCTAssertEqual(tl.du, 0)
+        XCTAssertEqual(tl.dv, 191)
+
+        // Portrait bottom-right (vx = 1, vy = 0) -> du = 255 (bottom), dv = 0 (right)
+        let br = CorridorAnalyzer.portraitNormalizedToDepthPixel(vx: 1, vy: 0, depthWidth: 256, depthHeight: 192)
+        XCTAssertEqual(br.du, 255)
+        XCTAssertEqual(br.dv, 0)
+    }
+
+    func testPersonFusionAndSoftHardnessPropagation() {
+        let analyzer = CorridorAnalyzer()
+        analyzer.updateFloorPlaneY(0.0)
+        let basis = makeLevelBasis(cameraY: 1.2)
+
+        // Soft couch on the right (~1.1m ahead, x = +0.4m)
+        var points: [SIMD3<Float>] = []
+        for x in stride(from: Float(0.32), through: Float(0.55), by: 0.05) {
+            for y in stride(from: Float(0.4), through: Float(0.9), by: 0.1) {
+                points.append(SIMD3<Float>(x, y, -1.05))
+            }
+        }
+
+        // Person standing straight ahead at 1.4m
+        let person = DetectedPerson(
+            worldPosition: SIMD3<Float>(0.0, 1.1, -1.4),
+            distanceMeters: 1.4,
+            azimuthRadians: 0.0,
+            confidence: 0.92
+        )
+
+        let snap = analyzer.analyze(
+            worldPoints: points,
+            basis: basis,
+            timestamp: 1.0,
+            surfaceLookup: { _ in .seat },
+            hardnessLookup: { _, _ in .soft },
+            detectedPeople: [person]
+        )
+
+        let center = snap.sectors[Sector.center.rawValue]
+        XCTAssertEqual(center.surfaceKind, .person)
+        XCTAssertEqual(center.hardness, .person)
+        XCTAssertEqual(snap.nearestPerson?.distanceMeters, 1.4)
+
+        let right = snap.sectors[Sector.right.rawValue]
+        XCTAssertEqual(right.hardness, .soft)
+        XCTAssertEqual(CueFormatter.describedObject(right), "soft chair")
+    }
+
+    func testSonarOnlyFeedbackModeDisablesVoiceAndHaptics() {
+        XCTAssertTrue(FeedbackMode.sonarOnly.sonarEnabled)
+        XCTAssertFalse(FeedbackMode.sonarOnly.hapticsEnabled)
+        XCTAssertFalse(FeedbackMode.sonarOnly.voiceEnabled)
     }
 
     func testCameraBasisTiltDetection() {
         let analyzer = CorridorAnalyzer()
-        // Pointing 30° upward -> tooHigh
         let highBasis = CameraHeadingBasis(
             position: SIMD3<Float>(0, 1.2, 0),
             horizontalForward: SIMD3<Float>(0, 0, -1),

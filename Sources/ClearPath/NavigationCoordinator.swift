@@ -5,12 +5,13 @@ import Foundation
 import UIKit
 
 /// Background ARSessionDelegate that runs strictly on a dedicated serial queue.
-/// Keeps all mutable LiDAR analysis state off the MainActor to satisfy strict Swift concurrency.
+/// Fuses LiDAR depth, ARKit mesh labels, and Apple Vision person + hard/soft classification.
 private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     let queue = DispatchQueue(label: "com.clearpath.lidar.processing", qos: .userInteractive)
 
     private let analyzer = CorridorAnalyzer()
     private let meshTracker = MeshClassifierTracker()
+    private let visionRecognizer = VisionObjectRecognizer()
     private var lastFrameTimestamp: TimeInterval = 0
     private var latestCameraY: Float = 1.15
 
@@ -21,6 +22,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         queue.async { [weak self] in
             self?.analyzer.resetFloorCalibration()
             self?.meshTracker.reset()
+            self?.visionRecognizer.reset()
         }
     }
 
@@ -37,9 +39,9 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        // Throttle depth processing to ~18 Hz to keep latency low (~55ms) and thermals cool.
+        // Throttle depth processing to ~16 Hz to leave headroom for Vision Neural Engine inference.
         let timestamp = frame.timestamp
-        guard timestamp - lastFrameTimestamp >= 0.055 else { return }
+        guard timestamp - lastFrameTimestamp >= 0.060 else { return }
         lastFrameTimestamp = timestamp
 
         guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth else { return }
@@ -54,6 +56,17 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             trackingGood = false
         }
 
+        // 1. Run Vision person recognition (~5.5 Hz) fused with LiDAR torso depth.
+        let detectedPeople = visionRecognizer.detectPeopleIfNeeded(
+            capturedImage: frame.capturedImage,
+            depthData: depthData,
+            intrinsics: frame.camera.intrinsics,
+            cameraTransform: frame.camera.transform,
+            basis: basis,
+            timestamp: timestamp
+        )
+
+        // 2. Unproject subsampled LiDAR depth pixels into gravity-aligned 3D space.
         let points = extractWorldPoints(
             depthData: depthData,
             capturedImage: frame.capturedImage,
@@ -61,6 +74,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             cameraTransform: frame.camera.transform
         )
 
+        // 3. Analyze corridor obstacles, drop-offs, open path, people, and hard/soft material tags.
         let snapshot = analyzer.analyze(
             worldPoints: points,
             basis: basis,
@@ -68,7 +82,21 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             surfaceLookup: { [weak self] pt in
                 self?.meshTracker.lookupSurface(near: pt) ?? .unknown
             },
+            hardnessLookup: { [weak self] pt, kind in
+                self?.visionRecognizer.lookupHardness(near: pt, meshKind: kind, timestamp: timestamp)
+                    ?? kind.defaultHardness
+            },
+            detectedPeople: detectedPeople,
             trackingGood: trackingGood
+        )
+
+        // 4. Periodically refine Hard vs. Soft classification (~3.3 Hz) on the closest active obstacle.
+        visionRecognizer.classifyNearestObstacleIfNeeded(
+            snapshot: snapshot,
+            capturedImage: frame.capturedImage,
+            intrinsics: frame.camera.intrinsics,
+            cameraTransform: frame.camera.transform,
+            timestamp: timestamp
         )
 
         onSnapshot?(snapshot)
@@ -133,7 +161,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         let confBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
         let confBytesPerRow = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
 
-        // Sample every 3rd pixel (~5,400 points on 256x192 depth map) for sub-millisecond speed.
         let step = 3
         var worldPoints: [SIMD3<Float>] = []
         worldPoints.reserveCapacity((depthWidth / step + 1) * (depthHeight / step + 1))
@@ -168,17 +195,17 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 }
 
-/// Orchestrates ARKit LiDAR capture, background 3D corridor analysis, and real-time audio/haptic/voice output.
+/// Orchestrates ARKit LiDAR capture, Vision recognition, and real-time stereo audio/haptic/voice output.
 @MainActor
 final class NavigationCoordinator: ObservableObject {
     @Published private(set) var snapshot: SpatialSnapshot = .empty
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var isPaused: Bool = false
-    @Published var feedbackMode: FeedbackMode = .full
+    @Published var feedbackMode: FeedbackMode = .sonarOnly
     @Published private(set) var isHeadphonesConnected: Bool = false
     @Published private(set) var hardwareSupported: Bool = true
     @Published private(set) var statusBanner: String = "Initializing LiDAR..."
-    @Published private(set) var lastSpokenCue: String = "Tap anywhere to hear what is ahead."
+    @Published private(set) var lastSpokenCue: String = "Sonar Only active · Tap anywhere for voice summary."
 
     private let session = ARSession()
     private let processor = LiDARSessionProcessor()
@@ -265,7 +292,7 @@ final class NavigationCoordinator: ObservableObject {
         guard hardwareSupported else { return }
         if isPaused {
             isPaused = false
-            audioEngine.start()
+            if feedbackMode.sonarEnabled { audioEngine.start() }
             hapticEngine.prepareEngine()
             hapticEngine.playPauseToggle(paused: false)
             voiceGuide.speakImmediately("Scanning resumed.")
@@ -308,6 +335,10 @@ final class NavigationCoordinator: ObservableObject {
         voiceGuide.speakImmediately("Floor recalibrated.")
     }
 
+    func previewTone(hardness: SurfaceHardness, azimuthRadians: Float = 0) {
+        audioEngine.playSampleTone(hardness: hardness, azimuthRadians: azimuthRadians)
+    }
+
     private func handleSnapshot(_ newSnapshot: SpatialSnapshot) {
         self.snapshot = newSnapshot
 
@@ -322,7 +353,8 @@ final class NavigationCoordinator: ObservableObject {
         } else if newSnapshot.tiltStatus == .tooLow {
             statusBanner = "Aim slightly higher"
         } else {
-            statusBanner = isHeadphonesConnected ? "Scanning · 3D Spatial Audio (Headphones)" : "Scanning · Stereo Speaker"
+            let routeText = isHeadphonesConnected ? "3D Headphones" : "Stereo Speaker"
+            statusBanner = "\(feedbackMode.displayName) · \(routeText)"
         }
 
         audioEngine.process(snapshot: newSnapshot, enabled: feedbackMode.sonarEnabled)

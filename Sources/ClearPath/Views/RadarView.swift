@@ -1,7 +1,7 @@
 import ClearPathCore
 import SwiftUI
 
-/// High-contrast top-down polar LiDAR radar for visual testing and sighted spotters.
+/// High-contrast top-down polar LiDAR radar showing distance, Hard/Soft/Person tags, and clearest open path.
 struct RadarView: View {
     let snapshot: SpatialSnapshot
     let isPaused: Bool
@@ -9,7 +9,7 @@ struct RadarView: View {
     private let maxDisplayRange: CGFloat = 4.0
 
     var body: some View {
-        GeometryReader { geo in
+        GeometryReader { _ in
             Canvas { context, size in
                 let origin = CGPoint(x: size.width / 2, y: size.height - 26)
                 let maxRadius = min(size.width * 0.46, size.height - 44)
@@ -51,6 +51,10 @@ struct RadarView: View {
                     for i in 0 ..< count {
                         let startDeg = -135.0 + Double(i) * spanDeg
                         let endDeg = startDeg + spanDeg
+                        let midAzRad = Float((-45.0 + (Double(i) + 0.5) * spanDeg) * .pi / 180.0)
+                        let sector = Sector.from(azimuthRadians: midAzRad)
+                        let hardness = sector.map { snapshot.sectors[$0.rawValue].hardness } ?? .unknown
+
                         let dist = min(CGFloat(bins[i]), maxDisplayRange)
                         let r = maxRadius * (dist / maxDisplayRange)
 
@@ -65,10 +69,9 @@ struct RadarView: View {
                         )
                         wedge.closeSubpath()
 
-                        let wedgeColor = color(for: bins[i]).opacity(isPaused ? 0.25 : 0.52)
-                        context.fill(wedge, with: .color(wedgeColor))
+                        let baseColor = color(for: bins[i], hardness: hardness)
+                        context.fill(wedge, with: .color(baseColor.opacity(isPaused ? 0.22 : 0.48)))
 
-                        // Bright outer edge showing detected surface boundary
                         var rim = Path()
                         rim.addArc(
                             center: origin,
@@ -77,8 +80,25 @@ struct RadarView: View {
                             endAngle: .degrees(endDeg),
                             clockwise: false
                         )
-                        context.stroke(rim, with: .color(color(for: bins[i])), lineWidth: 3.0)
+                        context.stroke(rim, with: .color(baseColor), lineWidth: 3.0)
                     }
+                }
+
+                // Highlight detected person with a glowing cyan marker on the radar
+                if !isPaused, let person = snapshot.nearestPerson, person.distanceMeters <= Float(maxDisplayRange) {
+                    let angleRad = -Double.pi / 2 + Double(person.azimuthRadians)
+                    let r = maxRadius * CGFloat(person.distanceMeters) / maxDisplayRange
+                    let pt = CGPoint(
+                        x: origin.x + r * CGFloat(cos(angleRad)),
+                        y: origin.y + r * CGFloat(sin(angleRad))
+                    )
+                    var halo = Path()
+                    halo.addEllipse(in: CGRect(x: pt.x - 12, y: pt.y - 12, width: 24, height: 24))
+                    context.stroke(halo, with: .color(.cyan), lineWidth: 2.5)
+
+                    var core = Path()
+                    core.addEllipse(in: CGRect(x: pt.x - 6, y: pt.y - 6, width: 12, height: 12))
+                    context.fill(core, with: .color(.cyan))
                 }
 
                 // Draw clearest open-path arrow
@@ -92,11 +112,11 @@ struct RadarView: View {
                     var line = Path()
                     line.move(to: origin)
                     line.addLine(to: tip)
-                    context.stroke(line, with: .color(.cyan), style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: [6, 5]))
+                    context.stroke(line, with: .color(.mint), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [6, 5]))
 
                     var dot = Path()
-                    dot.addEllipse(in: CGRect(x: tip.x - 5, y: tip.y - 5, width: 10, height: 10))
-                    context.fill(dot, with: .color(.cyan))
+                    dot.addEllipse(in: CGRect(x: tip.x - 4, y: tip.y - 4, width: 8, height: 8))
+                    context.fill(dot, with: .color(.mint))
                 }
 
                 // User origin marker
@@ -108,15 +128,23 @@ struct RadarView: View {
         .accessibilityHidden(true)
     }
 
-    private func color(for meters: Float) -> Color {
-        if meters < 0.75 {
-            return .red
-        } else if meters < 1.35 {
-            return .orange
-        } else if meters < 2.30 {
-            return .yellow
-        } else {
+    private func color(for meters: Float, hardness: SurfaceHardness) -> Color {
+        if meters >= 2.40 {
             return .green
+        }
+        switch hardness {
+        case .person:
+            return .cyan
+        case .soft:
+            return meters < 0.70 ? .pink : .purple
+        case .hard, .unknown:
+            if meters < 0.70 {
+                return .red
+            } else if meters < 1.35 {
+                return .orange
+            } else {
+                return .yellow
+            }
         }
     }
 }

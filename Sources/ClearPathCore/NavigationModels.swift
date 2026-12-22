@@ -58,6 +58,7 @@ public enum ProximityLevel: Int, Comparable, Sendable {
 
 public enum SurfaceKind: String, Sendable {
     case unknown
+    case person
     case wall
     case door
     case table
@@ -69,6 +70,7 @@ public enum SurfaceKind: String, Sendable {
     public var spokenNoun: String {
         switch self {
         case .unknown: return "obstacle"
+        case .person: return "person"
         case .wall: return "wall"
         case .door: return "door"
         case .table: return "table"
@@ -77,6 +79,57 @@ public enum SurfaceKind: String, Sendable {
         case .ceiling: return "ceiling"
         case .window: return "window"
         }
+    }
+
+    /// Default material hardness inferred from ARKit mesh classification before Vision refinement.
+    public var defaultHardness: SurfaceHardness {
+        switch self {
+        case .person:
+            return .person
+        case .seat:
+            return .soft
+        case .wall, .door, .table, .window, .floor, .ceiling:
+            return .hard
+        case .unknown:
+            return .unknown
+        }
+    }
+}
+
+/// Acoustic material category used to pick distinct 3D spatial sonar timbres.
+public enum SurfaceHardness: String, Sendable {
+    case hard
+    case soft
+    case person
+    case unknown
+
+    public var displayName: String {
+        switch self {
+        case .hard: return "Hard"
+        case .soft: return "Soft"
+        case .person: return "Person"
+        case .unknown: return "Object"
+        }
+    }
+}
+
+/// A person detected via Apple Vision and localized in 3D via LiDAR depth.
+public struct DetectedPerson: Sendable {
+    public let worldPosition: SIMD3<Float>
+    public let distanceMeters: Float
+    public let azimuthRadians: Float
+    public let confidence: Float
+
+    public init(
+        worldPosition: SIMD3<Float>,
+        distanceMeters: Float,
+        azimuthRadians: Float,
+        confidence: Float
+    ) {
+        self.worldPosition = worldPosition
+        self.distanceMeters = distanceMeters
+        self.azimuthRadians = azimuthRadians
+        self.confidence = confidence
     }
 }
 
@@ -97,51 +150,53 @@ public enum TiltStatus: Equatable, Sendable {
 }
 
 public enum FeedbackMode: String, CaseIterable, Identifiable, Sendable {
+    case sonarOnly
+    case sonarAndHaptics
     case full
-    case hapticsAndVoice
-    case voiceOnly
     case quietHaptics
+    case voiceOnly
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
+        case .sonarOnly: return "Sonar Only"
+        case .sonarAndHaptics: return "Sonar & Haptics"
         case .full: return "Sonar, Haptics & Voice"
-        case .hapticsAndVoice: return "Haptics & Voice"
-        case .voiceOnly: return "Voice Assistant"
         case .quietHaptics: return "Haptics Only"
+        case .voiceOnly: return "Voice Assistant"
         }
     }
 
     public var sonarEnabled: Bool {
-        self == .full
+        self == .sonarOnly || self == .sonarAndHaptics || self == .full
     }
 
     public var hapticsEnabled: Bool {
-        self == .full || self == .hapticsAndVoice || self == .quietHaptics
+        self == .sonarAndHaptics || self == .full || self == .quietHaptics
     }
 
     public var voiceEnabled: Bool {
-        self == .full || self == .hapticsAndVoice || self == .voiceOnly
+        self == .full || self == .voiceOnly
     }
 
     public func next() -> FeedbackMode {
         let all = Self.allCases
-        guard let idx = all.firstIndex(of: self) else { return .full }
+        guard let idx = all.firstIndex(of: self) else { return .sonarOnly }
         return all[(idx + 1) % all.count]
     }
 
     public func previous() -> FeedbackMode {
         let all = Self.allCases
-        guard let idx = all.firstIndex(of: self) else { return .full }
+        guard let idx = all.firstIndex(of: self) else { return .sonarOnly }
         return all[(idx - 1 + all.count) % all.count]
     }
 }
 
 public struct CorridorConfig: Sendable {
-    public var stopDistanceMeters: Float = 0.75
+    public var stopDistanceMeters: Float = 0.70
     public var cautionDistanceMeters: Float = 1.35
-    public var noticeDistanceMeters: Float = 2.30
+    public var noticeDistanceMeters: Float = 2.40
     public var maxScanRangeMeters: Float = 4.50
     public var minScanRangeMeters: Float = 0.25
 
@@ -220,23 +275,29 @@ public struct SectorReading: Sendable, Identifiable {
     public let distanceMeters: Float
     public let azimuthRadians: Float
     public let surfaceKind: SurfaceKind
+    public let hardness: SurfaceHardness
     public let proximity: ProximityLevel
     public let sampleCount: Int
+    public let representativeWorldPoint: SIMD3<Float>?
 
     public init(
         sector: Sector,
         distanceMeters: Float,
         azimuthRadians: Float,
         surfaceKind: SurfaceKind,
+        hardness: SurfaceHardness = .unknown,
         proximity: ProximityLevel,
-        sampleCount: Int
+        sampleCount: Int,
+        representativeWorldPoint: SIMD3<Float>? = nil
     ) {
         self.sector = sector
         self.distanceMeters = distanceMeters
         self.azimuthRadians = azimuthRadians
         self.surfaceKind = surfaceKind
+        self.hardness = hardness
         self.proximity = proximity
         self.sampleCount = sampleCount
+        self.representativeWorldPoint = representativeWorldPoint
     }
 }
 
@@ -248,7 +309,9 @@ public struct SpatialSnapshot: Sendable {
     public let nearestAzimuthRadians: Float
     public let nearestSector: Sector
     public let nearestSurface: SurfaceKind
+    public let nearestHardness: SurfaceHardness
     public let nearestProximity: ProximityLevel
+    public let nearestPerson: DetectedPerson?
     public let clearestHeadingAzimuthRadians: Float?
     public let clearestHeadingDistanceMeters: Float
     public let dropOff: DropOffAlert
@@ -268,8 +331,10 @@ public struct SpatialSnapshot: Sendable {
                 distanceMeters: 4.5,
                 azimuthRadians: $0.centerAzimuthRadians,
                 surfaceKind: .unknown,
+                hardness: .unknown,
                 proximity: .clear,
-                sampleCount: 0
+                sampleCount: 0,
+                representativeWorldPoint: nil
             )
         },
         centerDistanceMeters: 4.5,
@@ -277,7 +342,9 @@ public struct SpatialSnapshot: Sendable {
         nearestAzimuthRadians: 0,
         nearestSector: .center,
         nearestSurface: .unknown,
+        nearestHardness: .unknown,
         nearestProximity: .clear,
+        nearestPerson: nil,
         clearestHeadingAzimuthRadians: 0,
         clearestHeadingDistanceMeters: 4.5,
         dropOff: .none,

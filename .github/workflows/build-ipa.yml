@@ -31,6 +31,7 @@ jobs:
         run: xcodegen generate
 
       - name: Build Unsigned Release App (iphoneos)
+        shell: bash
         run: |
           set -o pipefail
           xcodebuild build \
@@ -43,15 +44,16 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            | tee xcodebuild.log
-        shell: bash
+            2>&1 | tee xcodebuild.log
 
       - name: Print compiler errors on failure
         if: failure()
+        shell: bash
         run: |
-          if [ -f xcodebuild.log ]; then
-            grep -n "error:" xcodebuild.log || tail -n 80 xcodebuild.log
-          fi
+          echo "=== Matching error/failure lines ==="
+          grep -n -iE "error:|fatal error|undefined symbol|ld:|BUILD FAILED" xcodebuild.log | tail -n 60 || true
+          echo "=== Last 40 lines of log ==="
+          tail -n 40 xcodebuild.log || true
 
       - name: Package Unsigned IPA
         run: |

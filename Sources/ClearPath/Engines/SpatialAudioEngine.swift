@@ -6,7 +6,7 @@ import QuartzCore
 /// 3D spatialized audio sonar and directional open-path chimes using AVAudioEnvironmentNode.
 /// Uses synthesized mono PCM buffers so HRTF spatialization works out of the box with headphones/AirPods
 /// and falls back cleanly to stereo panning on the iPhone speakers.
-final class SpatialAudioEngine {
+final class SpatialAudioEngine: NSObject {
     private let engine = AVAudioEngine()
     private let environment = AVAudioEnvironmentNode()
     private let sonarPlayer = AVAudioPlayerNode()
@@ -25,7 +25,8 @@ final class SpatialAudioEngine {
 
     var onRouteChanged: ((Bool) -> Void)?
 
-    init() {
+    override init() {
+        super.init()
         setupBuffers()
         setupGraph()
         observeAudioNotifications()

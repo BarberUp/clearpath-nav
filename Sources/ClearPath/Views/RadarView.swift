@@ -31,7 +31,10 @@ struct RadarView: View {
                         lineWidth: ringMeters == 1.0 ? 1.5 : 1.0
                     )
 
-                    let labelPoint = CGPoint(x: origin.x + r * cos(-.pi / 4) + 12, y: origin.y + r * sin(-.pi / 4))
+                    let labelPoint = CGPoint(
+                        x: origin.x + r * CGFloat(cos(-Double.pi / 4.0)) + 12,
+                        y: origin.y + r * CGFloat(sin(-Double.pi / 4.0))
+                    )
                     context.draw(
                         Text("\(Int(ringMeters))m")
                             .font(.caption2.monospacedDigit())

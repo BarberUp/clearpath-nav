@@ -13,22 +13,11 @@ settings:
     SUPPORTS_MACCATALYST: NO
     ENABLE_BITCODE: NO
 
-targets:
+packages:
   ClearPathCore:
-    type: framework
-    platform: iOS
-    sources:
-      - path: Sources/ClearPathCore
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.core
-        MACH_O_TYPE: staticlib
-        DEFINES_MODULE: YES
-        GENERATE_INFOPLIST_FILE: YES
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGNING_REQUIRED: NO
-        CODE_SIGN_IDENTITY: ""
+    path: .
 
+targets:
   ClearPath:
     type: application
     platform: iOS
@@ -37,10 +26,7 @@ targets:
         excludes:
           - Info.plist
     dependencies:
-      - target: ClearPathCore
-        embed: false
-    info:
-      path: Sources/ClearPath/Info.plist
+      - package: ClearPathCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.navigator
@@ -55,25 +41,8 @@ targets:
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
 
-  ClearPathCoreTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources:
-      - path: Tests/ClearPathCoreTests
-    dependencies:
-      - target: ClearPathCore
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.clearpath.coretests
-        GENERATE_INFOPLIST_FILE: YES
-
 schemes:
   ClearPath:
     build:
       targets:
         ClearPath: all
-        ClearPathCore: all
-        ClearPathCoreTests: [test]
-    test:
-      targets:
-        - ClearPathCoreTests

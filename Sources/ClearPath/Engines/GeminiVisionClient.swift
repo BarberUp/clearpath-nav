@@ -9,15 +9,15 @@ struct GeminiObjectResult: Sendable {
 
 enum GeminiError: LocalizedError {
     case missingAPIKey
-    case invalidResponse
+    case invalidResponse(detail: String)
     case apiError(statusCode: Int, message: String)
 
     var errorDescription: String? {
         switch self {
         case .missingAPIKey:
             return "No Gemini API key configured."
-        case .invalidResponse:
-            return "Could not read Gemini's response."
+        case .invalidResponse(let detail):
+            return "Invalid Gemini response: \(detail)"
         case .apiError(let code, let message):
             return "Gemini error (\(code)): \(message)"
         }
@@ -25,10 +25,9 @@ enum GeminiError: LocalizedError {
 }
 
 /// Lightweight native URLSession client for Google Gemini Vision (`generativelanguage.googleapis.com`).
-/// Supports:
-/// - Single Tap: concise, vivid description of the central object + structured label/hardness to update the live map.
-/// - Long Press: detailed movement-focused scene breakdown (hallways, doors, obstacles, and smaller prominent items).
-/// - Automatic Flash model fallback if an older/newer model alias returns 404.
+/// - Disables thinking (`thinkingBudget: 0`) where supported for sub-second latency and retries cleanly without it if unsupported.
+/// - Filters out internal `"thought": true` parts so only final spoken answers are read aloud.
+/// - Automatically falls back across active Flash models / discovers available Flash models on 404.
 final class GeminiVisionClient {
     static let defaultModel = "gemini-2.5-flash"
     static let fallbackModels = [
@@ -95,7 +94,7 @@ final class GeminiVisionClient {
 
         Return ONLY valid JSON with these exact keys:
         {
-          "spoken": "One crisp, vivid spoken sentence (max 18 words) describing the central object, its material/feel (wooden, soft fabric, glass, metal, etc.), and its LiDAR distance if closer than 4 meters. No markdown, no 'I see'.",
+          "spoken": "One crisp, vivid spoken sentence (max 20 words) describing the central object, its material/texture (wooden, soft fabric, glass, metal, etc.), and its LiDAR distance if closer than 4 meters. No markdown, no 'I see'.",
           "label": "Short 1-3 word lowercase object name for a floorplan pin (e.g. 'fabric couch', 'wooden desk', 'closed door', 'potted plant', 'person').",
           "hardness": "One of: hard, soft, person"
         }
@@ -106,10 +105,9 @@ final class GeminiVisionClient {
             prompt: prompt,
             jpegData: jpegData,
             jsonMode: true,
-            maxOutputTokens: 160
+            maxOutputTokens: 1024
         )
 
-        // Parse structured JSON response; fall back gracefully to raw text if needed.
         if let parsed = parseObjectJSON(rawText) {
             return parsed
         }
@@ -164,7 +162,7 @@ final class GeminiVisionClient {
             prompt: prompt,
             jpegData: jpegData,
             jsonMode: false,
-            maxOutputTokens: 320
+            maxOutputTokens: 1024
         )
 
         return text
@@ -173,7 +171,6 @@ final class GeminiVisionClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Tests the API key and auto-selects a working Flash model if the currently configured model returns 404.
     func testConnection() async throws -> String {
         let key = apiKey
         guard !key.isEmpty else { throw GeminiError.missingAPIKey }
@@ -183,9 +180,9 @@ final class GeminiVisionClient {
             prompt: "Reply with just the two words: Gemini ready.",
             jpegData: nil,
             jsonMode: false,
-            maxOutputTokens: 20
+            maxOutputTokens: 256
         )
-        return "Connected using \(selectedModel): \(response.trimmingCharacters(in: .whitespacesAndNewlines))"
+        return "Connected (\(selectedModel)): \(response.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
 
     private func generateWithFallback(
@@ -200,11 +197,11 @@ final class GeminiVisionClient {
             candidates.append(model)
         }
 
-        var lastError: Error = GeminiError.invalidResponse
+        var lastError: Error = GeminiError.invalidResponse(detail: "No response received")
 
         for model in candidates {
             do {
-                let text = try await callGenerateContent(
+                let text = try await callWithThinkingRetry(
                     model: model,
                     apiKey: apiKey,
                     prompt: prompt,
@@ -218,9 +215,12 @@ final class GeminiVisionClient {
                 return text
             } catch let err as GeminiError {
                 lastError = err
-                // Retry next candidate only when model ID is not found (404) or deprecated (400 model error).
-                if case .apiError(let code, _) = err, code == 404 {
-                    continue
+                if case .apiError(let code, let msg) = err {
+                    let lower = msg.lowercased()
+                    // Try next model if this model ID isn't found or isn't supported for this key.
+                    if code == 404 || lower.contains("not found") || lower.contains("not supported") {
+                        continue
+                    }
                 }
                 throw err
             } catch {
@@ -232,7 +232,7 @@ final class GeminiVisionClient {
         // Last resort: query /v1beta/models to auto-discover an active flash model for this API key.
         if let discovered = try? await discoverAvailableFlashModel(apiKey: apiKey) {
             selectedModel = discovered
-            return try await callGenerateContent(
+            return try await callWithThinkingRetry(
                 model: discovered,
                 apiKey: apiKey,
                 prompt: prompt,
@@ -245,7 +245,9 @@ final class GeminiVisionClient {
         throw lastError
     }
 
-    private func callGenerateContent(
+    /// Tries disabling thinking first (`thinkingBudget: 0`) for fast sub-second latency;
+    /// if the model rejects `thinkingConfig` with HTTP 400, immediately retries without it.
+    private func callWithThinkingRetry(
         model: String,
         apiKey: String,
         prompt: String,
@@ -253,9 +255,46 @@ final class GeminiVisionClient {
         jsonMode: Bool,
         maxOutputTokens: Int
     ) async throws -> String {
+        do {
+            return try await callGenerateContent(
+                model: model,
+                apiKey: apiKey,
+                prompt: prompt,
+                jpegData: jpegData,
+                jsonMode: jsonMode,
+                maxOutputTokens: maxOutputTokens,
+                disableThinking: true
+            )
+        } catch let err as GeminiError {
+            if case .apiError(let code, let msg) = err,
+               code == 400,
+               msg.lowercased().contains("think") {
+                return try await callGenerateContent(
+                    model: model,
+                    apiKey: apiKey,
+                    prompt: prompt,
+                    jpegData: jpegData,
+                    jsonMode: jsonMode,
+                    maxOutputTokens: max(1024, maxOutputTokens),
+                    disableThinking: false
+                )
+            }
+            throw err
+        }
+    }
+
+    private func callGenerateContent(
+        model: String,
+        apiKey: String,
+        prompt: String,
+        jpegData: Data?,
+        jsonMode: Bool,
+        maxOutputTokens: Int,
+        disableThinking: Bool
+    ) async throws -> String {
         let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(cleanModel):generateContent?key=\(apiKey)") else {
-            throw GeminiError.invalidResponse
+            throw GeminiError.invalidResponse(detail: "Bad URL")
         }
 
         var parts: [[String: Any]] = [["text": prompt]]
@@ -275,6 +314,9 @@ final class GeminiVisionClient {
         if jsonMode {
             generationConfig["responseMimeType"] = "application/json"
         }
+        if disableThinking {
+            generationConfig["thinkingConfig"] = ["thinkingBudget": 0]
+        }
 
         let payload: [String: Any] = [
             "contents": [["parts": parts]],
@@ -288,7 +330,7 @@ final class GeminiVisionClient {
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
-            throw GeminiError.invalidResponse
+            throw GeminiError.invalidResponse(detail: "Non-HTTP response")
         }
 
         guard (200 ..< 300).contains(http.statusCode) else {
@@ -298,14 +340,25 @@ final class GeminiVisionClient {
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = json["candidates"] as? [[String: Any]],
-              let first = candidates.first,
-              let content = first["content"] as? [String: Any],
-              let respParts = content["parts"] as? [[String: Any]] else {
-            throw GeminiError.invalidResponse
+              let first = candidates.first else {
+            throw GeminiError.invalidResponse(detail: "No candidates returned")
         }
 
-        let combined = respParts.compactMap { $0["text"] as? String }.joined(separator: " ")
-        guard !combined.isEmpty else { throw GeminiError.invalidResponse }
+        let finishReason = first["finishReason"] as? String ?? "unknown"
+        guard let content = first["content"] as? [String: Any],
+              let respParts = content["parts"] as? [[String: Any]] else {
+            throw GeminiError.invalidResponse(detail: "Empty content (finishReason: \(finishReason))")
+        }
+
+        // Skip internal thought parts (`"thought": true`) so only the actual spoken answer is extracted.
+        let answerTexts = respParts.compactMap { part -> String? in
+            if (part["thought"] as? Bool) == true { return nil }
+            return part["text"] as? String
+        }
+        let combined = answerTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !combined.isEmpty else {
+            throw GeminiError.invalidResponse(detail: "Empty text (finishReason: \(finishReason))")
+        }
         return combined
     }
 
@@ -327,7 +380,8 @@ final class GeminiVisionClient {
             let short = name.hasPrefix("models/") ? String(name.dropFirst(7)) : name
             let lower = short.lowercased()
             guard lower.contains("gemini"), lower.contains("flash"),
-                  !lower.contains("tts"), !lower.contains("audio"), !lower.contains("image"), !lower.contains("omni") else {
+                  !lower.contains("tts"), !lower.contains("audio"), !lower.contains("image"),
+                  !lower.contains("omni"), !lower.contains("live"), !lower.contains("thinking") else {
                 return nil
             }
             return short

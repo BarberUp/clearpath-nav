@@ -362,6 +362,7 @@ final class NavigationCoordinator: ObservableObject {
     @Published var pendingCorrection: PendingObjectCorrection?
     @Published private(set) var isQueryingGemini: Bool = false
     @Published private(set) var geminiConfigured: Bool = false
+    @Published private(set) var lastGeminiError: String = ""
     @Published private(set) var isHeadphonesConnected: Bool = false
     @Published private(set) var hardwareSupported: Bool = true
     @Published private(set) var statusBanner: String = "Initializing LiDAR..."
@@ -542,6 +543,7 @@ final class NavigationCoordinator: ObservableObject {
                 let result = try await self.geminiClient.describeCentralObject(jpegData: jpeg, snapshot: currentSnap)
                 guard !Task.isCancelled else { return }
                 self.isQueryingGemini = false
+                self.lastGeminiError = ""
                 self.voiceGuide.speakImmediately(result.spokenDescription)
 
                 // Automatically enrich the live 2D map & hard/soft stereo tone with Gemini's identification!
@@ -560,9 +562,11 @@ final class NavigationCoordinator: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isQueryingGemini = false
+                let errText = error.localizedDescription
+                self.lastGeminiError = errText
                 let fallback = CueFormatter.describeScene(currentSnap)
-                self.lastSpokenCue = "Gemini unavailable (\(error.localizedDescription)). \(fallback)"
-                self.voiceGuide.speakImmediately(fallback)
+                self.voiceGuide.speakImmediately("Gemini error. \(fallback)")
+                self.lastSpokenCue = "Gemini error: \(errText)"
             }
         }
     }
@@ -597,13 +601,16 @@ final class NavigationCoordinator: ObservableObject {
                 let description = try await self.geminiClient.describeSceneForMovement(jpegData: jpeg, snapshot: currentSnap)
                 guard !Task.isCancelled else { return }
                 self.isQueryingGemini = false
+                self.lastGeminiError = ""
                 self.voiceGuide.speakImmediately(description, rate: 0.52)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isQueryingGemini = false
+                let errText = error.localizedDescription
+                self.lastGeminiError = errText
                 let fallback = CueFormatter.describeScene(currentSnap)
-                self.lastSpokenCue = "Gemini unavailable (\(error.localizedDescription)). \(fallback)"
-                self.voiceGuide.speakImmediately(fallback)
+                self.voiceGuide.speakImmediately("Gemini error. \(fallback)")
+                self.lastSpokenCue = "Gemini error: \(errText)"
             }
         }
     }

@@ -118,7 +118,10 @@ struct ContentView: View {
         .sheet(isPresented: $showGeminiSettings, onDismiss: {
             coordinator.refreshGeminiStatus()
         }) {
-            GeminiSettingsSheet(client: coordinator.geminiClient)
+            GeminiSettingsSheet(
+                client: coordinator.geminiClient,
+                lastRuntimeError: coordinator.lastGeminiError
+            )
         }
         .sheet(isPresented: $showGuideSheet) {
             EyesClosedGuideSheet(
@@ -400,6 +403,7 @@ struct ContentView: View {
 private struct GeminiSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     let client: GeminiVisionClient
+    let lastRuntimeError: String
 
     @State private var apiKeyText: String
     @State private var modelText: String
@@ -413,8 +417,9 @@ private struct GeminiSettingsSheet: View {
         "gemini-2.0-flash"
     ]
 
-    init(client: GeminiVisionClient) {
+    init(client: GeminiVisionClient, lastRuntimeError: String) {
         self.client = client
+        self.lastRuntimeError = lastRuntimeError
         _apiKeyText = State(initialValue: client.apiKey)
         _modelText = State(initialValue: client.selectedModel)
     }
@@ -476,6 +481,10 @@ private struct GeminiSettingsSheet: View {
                         Text(testStatus)
                             .font(.footnote)
                             .foregroundStyle(testStatus.hasPrefix("Connected") ? .green : .orange)
+                    } else if !lastRuntimeError.isEmpty {
+                        Text("Last tap error: \(lastRuntimeError)")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
                     }
                 }
 

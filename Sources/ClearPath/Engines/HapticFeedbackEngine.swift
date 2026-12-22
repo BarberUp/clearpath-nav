@@ -192,7 +192,7 @@ final class HapticFeedbackEngine {
         guard let engine = engine else { return }
         do {
             let pattern = try CHHapticPattern(events: events, parameters: [])
-            let player = try engine.makePlayer(withPattern: pattern)
+            let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
             // Re-prepare if the haptic server restarted.

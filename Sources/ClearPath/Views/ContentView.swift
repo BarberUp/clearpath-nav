@@ -5,39 +5,49 @@ struct ContentView: View {
     @StateObject private var coordinator = NavigationCoordinator()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showGuideSheet = false
+    @State private var mapScale: CGFloat = 58.0
+    @State private var lastMagnification: CGFloat = 1.0
 
     var body: some View {
         ZStack {
-            backgroundColor
+            // Full-screen live 2D environment map
+            baseBackground
                 .ignoresSafeArea()
 
-            VStack(spacing: 14) {
-                topStatusBar
+            EnvironmentMapView(
+                map: coordinator.mapSnapshot,
+                snapshot: coordinator.snapshot,
+                headingUp: coordinator.isHeadingUpMap,
+                pixelsPerMeter: mapScale
+            )
+            .ignoresSafeArea()
 
-                // Full-area eyes-closed gesture pad & live LiDAR radar
-                VStack(spacing: 12) {
-                    hazardHeadline
-
-                    RadarView(snapshot: coordinator.snapshot, isPaused: coordinator.isPaused)
-                        .frame(maxHeight: 270)
-
-                    sectorStrip
-
-                    lastCueBanner
-
-                    Text("Tap: Describe · Double-tap: Pause · Swipe: Mode · Hold: Calibrate Floor")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.65))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Full-screen eyes-closed gesture layer over the map
+            Color.clear
                 .contentShape(Rectangle())
                 .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            let delta = value / lastMagnification
+                            lastMagnification = value
+                            mapScale = max(24.0, min(140.0, mapScale * delta))
+                        }
+                        .onEnded { _ in
+                            lastMagnification = 1.0
+                        }
+                )
+                .simultaneousGesture(
                     DragGesture(minimumDistance: 45, coordinateSpace: .local)
                         .onEnded { value in
-                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                            coordinator.cycleFeedbackMode(forward: value.translation.width < 0)
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            if dy > 55 && abs(dy) > abs(dx) {
+                                // Swipe down -> label / correct object straight ahead!
+                                coordinator.beginObjectCorrection()
+                            } else if abs(dx) > abs(dy) {
+                                // Swipe left / right -> cycle feedback mode
+                                coordinator.cycleFeedbackMode(forward: dx < 0)
+                            }
                         }
                 )
                 .onLongPressGesture(minimumDuration: 0.75) {
@@ -50,14 +60,31 @@ struct ContentView: View {
                     coordinator.describeSceneOnDemand()
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Navigation Radar Pad")
+                .accessibilityLabel("Live Environment Map and Navigation Pad")
                 .accessibilityValue(CueFormatter.describeScene(coordinator.snapshot))
-                .accessibilityHint("Tap to hear what is ahead. Double tap to pause or resume. Swipe left or right to change feedback mode.")
+                .accessibilityHint("Tap to describe ahead. Double tap to pause. Swipe down to label an object. Swipe left or right to change mode.")
 
-                bottomControls
+            // Floating HUD overlays
+            VStack(spacing: 10) {
+                topSwipeDownHandle
+
+                // Top row: compact object/distance readout (left) + Corner Radar PiP (right)
+                HStack(alignment: .top, spacing: 10) {
+                    topLeftHUD
+                    Spacer(minLength: 6)
+                    cornerRadarCard
+                }
+
+                Spacer()
+
+                // Compact cue banner & bottom controls
+                VStack(spacing: 8) {
+                    lastCueBanner
+                    bottomControls
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -77,6 +104,16 @@ struct ContentView: View {
                 break
             }
         }
+        .sheet(item: $coordinator.pendingCorrection) { pending in
+            CorrectObjectSheet(pending: pending) { name, material, hardness in
+                coordinator.submitObjectCorrection(
+                    pending: pending,
+                    name: name,
+                    materialDescriptor: material,
+                    hardness: hardness
+                )
+            }
+        }
         .sheet(isPresented: $showGuideSheet) {
             EyesClosedGuideSheet(
                 onPreviewTone: { hardness, azimuth in
@@ -86,148 +123,133 @@ struct ContentView: View {
         }
     }
 
-    private var backgroundColor: Color {
-        if coordinator.isPaused {
-            return Color(red: 0.08, green: 0.09, blue: 0.12)
+    private var baseBackground: Color {
+        if coordinator.snapshot.dropOff == .confirmed && !coordinator.isPaused {
+            return Color(red: 0.25, green: 0.03, blue: 0.05)
         }
-        if coordinator.snapshot.dropOff == .confirmed {
-            return Color(red: 0.35, green: 0.04, blue: 0.06)
-        }
-        if coordinator.snapshot.nearestHardness == .person && coordinator.snapshot.nearestProximity >= .caution {
-            return Color(red: 0.04, green: 0.16, blue: 0.24)
-        }
-        if coordinator.snapshot.nearestHardness == .soft && coordinator.snapshot.nearestProximity >= .caution {
-            return Color(red: 0.14, green: 0.07, blue: 0.22)
-        }
-        switch coordinator.snapshot.nearestProximity {
-        case .stop:
-            return Color(red: 0.28, green: 0.05, blue: 0.06)
-        case .caution:
-            return Color(red: 0.20, green: 0.12, blue: 0.03)
-        case .notice, .clear:
-            return Color(red: 0.05, green: 0.07, blue: 0.10)
-        }
+        return Color(red: 0.04, green: 0.06, blue: 0.09)
     }
 
-    private var topStatusBar: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ClearPath LiDAR")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Text(coordinator.statusBanner)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .lineLimit(1)
+    private var topSwipeDownHandle: some View {
+        Button {
+            coordinator.beginObjectCorrection()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.compact.down")
+                Text("Swipe down to label object ahead")
+                    .font(.caption.weight(.semibold))
             }
-            Spacer()
-            Button {
-                showGuideSheet = true
-            } label: {
-                Image(systemName: "questionmark.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-            .accessibilityLabel("Usage guide and tone tester")
+            .foregroundStyle(.white.opacity(0.85))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
         }
+        .accessibilityLabel("Label or correct object ahead")
     }
 
-    private var hazardHeadline: some View {
-        VStack(spacing: 4) {
+    private var topLeftHUD: some View {
+        let center = coordinator.snapshot.sectors[Sector.center.rawValue]
+        return VStack(alignment: .leading, spacing: 5) {
             if !coordinator.hardwareSupported {
-                Text("LiDAR Not Available")
-                    .font(.title.bold())
+                Text("No LiDAR")
+                    .font(.title3.bold())
                     .foregroundStyle(.red)
             } else if coordinator.isPaused {
                 Text("PAUSED")
-                    .font(.system(size: 40, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .font(.title2.bold())
+                    .foregroundStyle(.white.opacity(0.75))
             } else if coordinator.snapshot.dropOff == .confirmed {
-                Text("DROP-OFF AHEAD")
-                    .font(.system(size: 34, weight: .heavy, design: .rounded))
+                Text("DROP-OFF")
+                    .font(.title2.weight(.heavy))
                     .foregroundStyle(.red)
             } else {
-                let center = coordinator.snapshot.sectors[Sector.center.rawValue]
-                Text(distanceDisplay(center.distanceMeters))
-                    .font(.system(size: 46, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(colorFor(reading: center))
-
-                HStack(spacing: 8) {
-                    if center.proximity == .clear {
-                        Text("Clear ahead")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                    } else {
-                        let desc = CueFormatter.describedObject(center)
-                        Text("\(desc.prefix(1).uppercased() + desc.dropFirst()) ahead")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.92))
-
-                        hardnessBadge(center.hardness)
-                    }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(distanceDisplay(center.distanceMeters))
+                        .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(colorFor(reading: center))
+                    hardnessBadge(center)
                 }
 
-                if let person = coordinator.snapshot.nearestPerson,
-                   person.distanceMeters <= 3.5,
-                   center.surfaceKind != .person {
-                    Label(
-                        "Person \(CueFormatter.directionPhrase(azimuthRadians: person.azimuthRadians)) · \(String(format: "%.1fm", person.distanceMeters))",
-                        systemImage: "figure.stand"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.cyan)
-                    .padding(.top, 2)
+                Text(center.proximity == .clear
+                     ? "Clear ahead"
+                     : center.qualitativeDescription.prefix(1).uppercased() + center.qualitativeDescription.dropFirst())
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+            }
+
+            Text(coordinator.statusBanner)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.72))
+                .lineLimit(1)
+
+            Text("\(coordinator.mapSnapshot.objects.count) pins · \(coordinator.mapSnapshot.occupiedCells.count) cells")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.mint.opacity(0.85))
+        }
+        .padding(11)
+        .frame(maxWidth: 215, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var cornerRadarCard: some View {
+        VStack(spacing: 2) {
+            RadarView(snapshot: coordinator.snapshot, isPaused: coordinator.isPaused)
+                .frame(width: 138, height: 108)
+            HStack(spacing: 4) {
+                ForEach([Sector.left, Sector.center, Sector.right]) { sec in
+                    let r = coordinator.snapshot.sectors[sec.rawValue]
+                    Text(r.distanceMeters >= 4.0 ? "4+" : String(format: "%.1f", r.distanceMeters))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(colorFor(reading: r))
+                        .frame(maxWidth: .infinity)
                 }
             }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 5)
         }
+        .frame(width: 144)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+        )
     }
 
     @ViewBuilder
-    private func hardnessBadge(_ hardness: SurfaceHardness) -> some View {
-        switch hardness {
-        case .person:
-            Label("Person", systemImage: "figure.stand")
+    private func hardnessBadge(_ reading: SectorReading) -> some View {
+        if reading.isUserCorrected {
+            Text("★")
                 .font(.caption.bold())
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.cyan.opacity(0.25), in: Capsule())
-                .foregroundStyle(.cyan)
-        case .soft:
-            Text("SOFT")
-                .font(.caption2.bold())
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.purple.opacity(0.35), in: Capsule())
-                .foregroundStyle(.purple)
-        case .hard:
-            Text("HARD")
-                .font(.caption2.bold())
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.orange.opacity(0.30), in: Capsule())
-                .foregroundStyle(.orange)
-        case .unknown:
-            EmptyView()
-        }
-    }
-
-    private var sectorStrip: some View {
-        HStack(spacing: 8) {
-            ForEach(coordinator.snapshot.sectors) { reading in
-                VStack(spacing: 2) {
-                    Text(shortSectorLabel(reading.sector))
-                        .font(.caption2.bold())
-                        .foregroundStyle(.white.opacity(0.65))
-                    Text(reading.distanceMeters >= 4.0 ? "4m+" : String(format: "%.1fm", reading.distanceMeters))
-                        .font(.caption.monospacedDigit().bold())
-                        .foregroundStyle(colorFor(reading: reading))
-                    Text(shortHardnessTag(reading))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(tagColor(reading))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.yellow.opacity(0.28), in: Capsule())
+                .foregroundStyle(.yellow)
+        } else if reading.proximity != .clear {
+            switch reading.hardness {
+            case .person:
+                Text("PERSON")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.cyan.opacity(0.28), in: Capsule())
+                    .foregroundStyle(.cyan)
+            case .soft:
+                Text("SOFT")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.purple.opacity(0.35), in: Capsule())
+                    .foregroundStyle(.purple)
+            case .hard:
+                Text("HARD")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.30), in: Capsule())
+                    .foregroundStyle(.orange)
+            case .unknown:
+                EmptyView()
             }
         }
     }
@@ -237,39 +259,81 @@ struct ContentView: View {
             Image(systemName: coordinator.isHeadphonesConnected ? "airpodspro" : "speaker.wave.2.fill")
                 .foregroundStyle(.cyan)
             Text(coordinator.lastSpokenCue)
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.9))
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(2)
             Spacer()
+            Button {
+                showGuideSheet = true
+            } label: {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            .accessibilityLabel("Guide and tone tester")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var bottomControls: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button {
                 coordinator.cycleFeedbackMode(forward: true)
             } label: {
                 Label(coordinator.feedbackMode.displayName, systemImage: "waveform")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.white)
             }
+
+            Menu {
+                Button {
+                    coordinator.isHeadingUpMap.toggle()
+                } label: {
+                    Label(
+                        coordinator.isHeadingUpMap ? "Switch to North-Up Map" : "Switch to Heading-Up Map",
+                        systemImage: "safari"
+                    )
+                }
+                Button {
+                    coordinator.saveEnvironmentMap()
+                } label: {
+                    Label("Save House Map", systemImage: "square.and.arrow.down")
+                }
+                Button {
+                    coordinator.loadSavedEnvironmentMap()
+                } label: {
+                    Label("Load Saved Map", systemImage: "folder")
+                }
+                Button(role: .destructive) {
+                    coordinator.clearEnvironmentMap()
+                } label: {
+                    Label("Clear Map", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "map.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.mint)
+            }
+            .accessibilityLabel("Map options")
 
             Button {
                 coordinator.togglePause()
             } label: {
-                Label(coordinator.isPaused ? "Resume" : "Pause",
+                Label(coordinator.isPaused ? "Go" : "Pause",
                       systemImage: coordinator.isPaused ? "play.fill" : "pause.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(coordinator.isPaused ? Color.green : Color.orange, in: RoundedRectangle(cornerRadius: 14))
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(coordinator.isPaused ? Color.green : Color.orange, in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.black)
             }
         }
@@ -277,37 +341,7 @@ struct ContentView: View {
 
     private func distanceDisplay(_ meters: Float) -> String {
         if meters >= 4.0 { return "4.0m+" }
-        return String(format: "%.1f m", meters)
-    }
-
-    private func shortSectorLabel(_ sector: Sector) -> String {
-        switch sector {
-        case .farLeft: return "FL"
-        case .left: return "L"
-        case .center: return "FWD"
-        case .right: return "R"
-        case .farRight: return "FR"
-        }
-    }
-
-    private func shortHardnessTag(_ reading: SectorReading) -> String {
-        guard reading.proximity != .clear else { return "·" }
-        switch reading.hardness {
-        case .person: return "PERSON"
-        case .soft: return "SOFT"
-        case .hard: return "HARD"
-        case .unknown: return "OBJ"
-        }
-    }
-
-    private func tagColor(_ reading: SectorReading) -> Color {
-        guard reading.proximity != .clear else { return .white.opacity(0.25) }
-        switch reading.hardness {
-        case .person: return .cyan
-        case .soft: return .purple
-        case .hard: return .orange
-        case .unknown: return .white.opacity(0.6)
-        }
+        return String(format: "%.1fm", meters)
     }
 
     private func colorFor(reading: SectorReading) -> Color {
@@ -322,6 +356,115 @@ struct ContentView: View {
         case .caution: return .orange
         case .stop: return .red
         }
+    }
+}
+
+private struct CorrectObjectSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let pending: PendingObjectCorrection
+    let onSave: (String, String?, SurfaceHardness) -> Void
+
+    @State private var objectName: String
+    @State private var hardness: SurfaceHardness
+    @State private var selectedMaterial: String = ""
+    @FocusState private var isNameFocused: Bool
+
+    private let quickMaterials = ["", "wooden", "metal", "glass", "fabric", "plush", "plastic", "stone"]
+
+    init(
+        pending: PendingObjectCorrection,
+        onSave: @escaping (String, String?, SurfaceHardness) -> Void
+    ) {
+        self.pending = pending
+        self.onSave = onSave
+        _objectName = State(initialValue: pending.initialName)
+        _hardness = State(initialValue: pending.initialHardness)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Detected Ahead") {
+                    Text(pending.currentDescription)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Teach ClearPath What This Is") {
+                    TextField("e.g. couch, front door, shoe rack, dog", text: $objectName)
+                        .focused($isNameFocused)
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.done)
+                        .onChange(of: objectName) { newValue in
+                            let inferred = VisionObjectRecognizer.inferHardness(fromUserText: newValue)
+                            if !newValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                                hardness = inferred
+                            }
+                        }
+                        .onSubmit {
+                            saveAndDismiss()
+                        }
+
+                    Picker("Tone / Feel", selection: $hardness) {
+                        Text("Hard").tag(SurfaceHardness.hard)
+                        Text("Soft").tag(SurfaceHardness.soft)
+                        Text("Person").tag(SurfaceHardness.person)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("Optional Material Description") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(quickMaterials, id: \.self) { mat in
+                                Button {
+                                    selectedMaterial = mat
+                                } label: {
+                                    Text(mat.isEmpty ? "None" : mat.capitalized)
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            selectedMaterial == mat ? Color.cyan : Color.white.opacity(0.12),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(selectedMaterial == mat ? .black : .white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section {
+                    Text("ClearPath remembers this object both at its 3D location on your house map and visually, so next time you face it (even from another angle), it will identify it accurately.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Label Object Ahead")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { saveAndDismiss() }
+                        .disabled(objectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    isNameFocused = true
+                }
+            }
+        }
+    }
+
+    private func saveAndDismiss() {
+        let trimmed = objectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onSave(trimmed, selectedMaterial.isEmpty ? nil : selectedMaterial, hardness)
+        dismiss()
     }
 }
 
@@ -353,23 +496,17 @@ private struct EyesClosedGuideSheet: View {
                     }
                 }
 
-                Section("Feedback Modes (Swipe Left / Right)") {
-                    LabeledContent("Sonar Only", value: "Pure 3D stereo pings, no voice/haptics")
-                    LabeledContent("Sonar & Haptics", value: "3D pings + vibrations, no voice")
-                    LabeledContent("Sonar, Haptics & Voice", value: "All cues (calm indoor alerts)")
-                    LabeledContent("Haptics Only", value: "Silent tactile mode")
-                    LabeledContent("Voice Assistant", value: "Spoken alerts only")
+                Section("Straight-Ahead Distance Frequency") {
+                    Text("Ping speed straight ahead smoothly increases as you approach an object (~1 ping/sec at 2.6m up to ~10 pings/sec at 0.35m). Side obstacles (< 1.45m) play more softly in your left or right ear.")
                 }
 
-                Section("Eyes-Closed Gestures (Anywhere on Screen)") {
-                    LabeledContent("Single Tap", value: "Describe what's ahead + open-path chime")
+                Section("Gestures") {
+                    LabeledContent("Swipe Down", value: "Label / correct object ahead")
+                    LabeledContent("Single Tap", value: "Qualitative voice readout + open path")
                     LabeledContent("Double Tap", value: "Pause / Resume")
                     LabeledContent("Swipe Left / Right", value: "Switch feedback mode")
+                    LabeledContent("Pinch", value: "Zoom live 2D house map")
                     LabeledContent("Long Press", value: "Recalibrate floor height")
-                }
-
-                Section("How to Hold & Safety") {
-                    Text("Hold the iPhone upright (portrait) around chest height, tilted ~15° downward. LiDAR can miss clear glass, mirrors, very thin chair legs, and matte-black surfaces—walk slowly and prioritize safety.")
                 }
             }
             .navigationTitle("ClearPath Guide")

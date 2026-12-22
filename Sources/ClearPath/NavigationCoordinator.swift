@@ -3,27 +3,104 @@ import ClearPathCore
 import Combine
 import Foundation
 import UIKit
+import Vision
+
+/// Snapshot captured at the exact instant the user initiates a swipe-down object correction,
+/// before tilting the phone to type.
+struct PendingObjectCorrection: Identifiable {
+    let id = UUID()
+    let worldPoint: SIMD3<Float>
+    let distanceMeters: Float
+    let currentDescription: String
+    let initialName: String
+    let initialHardness: SurfaceHardness
+    let featurePrint: VNFeaturePrintObservation?
+}
 
 /// Background ARSessionDelegate that runs strictly on a dedicated serial queue.
-/// Fuses LiDAR depth, ARKit mesh labels, and Apple Vision person + hard/soft classification.
+/// Fuses LiDAR depth, ARKit mesh labels, Apple Vision recognition, and the live 2D EnvironmentMapStore.
 private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     let queue = DispatchQueue(label: "com.clearpath.lidar.processing", qos: .userInteractive)
 
     private let analyzer = CorridorAnalyzer()
     private let meshTracker = MeshClassifierTracker()
     private let visionRecognizer = VisionObjectRecognizer()
+    private let mapStore = EnvironmentMapStore()
+
     private var lastFrameTimestamp: TimeInterval = 0
-    private var latestCameraY: Float = 1.15
+    private var lastMapPublishTimestamp: TimeInterval = 0
+    private var latestCameraY: Float = 1.18
+    private var latestBasis: CameraHeadingBasis?
 
     var onSnapshot: ((SpatialSnapshot) -> Void)?
+    var onMapSnapshot: ((MapRenderSnapshot) -> Void)?
     var onInterruptionChanged: ((Bool) -> Void)?
 
     func resetFloorCalibration() {
         queue.async { [weak self] in
             self?.analyzer.resetFloorCalibration()
             self?.meshTracker.reset()
-            self?.visionRecognizer.reset()
         }
+    }
+
+    func clearMap() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.mapStore.reset()
+            self.visionRecognizer.reset()
+            self.onMapSnapshot?(self.mapStore.renderSnapshot())
+        }
+    }
+
+    func latestCenterFeaturePrint() -> VNFeaturePrintObservation? {
+        visionRecognizer.snapshotLatestCenterFeaturePrint()
+    }
+
+    func fallbackPointAhead(distance: Float = 1.2) -> SIMD3<Float> {
+        if let basis = latestBasis {
+            return basis.position + basis.horizontalForward * distance - SIMD3<Float>(0, 0.15, 0)
+        }
+        return SIMD3<Float>(0, 1.0, -distance)
+    }
+
+    func commitUserCorrection(
+        at worldPoint: SIMD3<Float>,
+        name: String,
+        materialDescriptor: String?,
+        hardness: SurfaceHardness,
+        featurePrint: VNFeaturePrintObservation?
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let identity = ObjectIdentity(
+                name: name,
+                materialDescriptor: materialDescriptor,
+                hardness: hardness,
+                isUserCorrected: true
+            )
+            self.mapStore.recordUserCorrection(
+                at: worldPoint,
+                name: name,
+                materialDescriptor: materialDescriptor,
+                hardness: hardness
+            )
+            if let fp = featurePrint {
+                self.visionRecognizer.learnVisualObject(featurePrint: fp, identity: identity)
+            }
+            self.onMapSnapshot?(self.mapStore.renderSnapshot())
+        }
+    }
+
+    func exportMapJSON() -> Data? {
+        mapStore.exportJSON()
+    }
+
+    func importMapJSON(_ data: Data) -> Bool {
+        let ok = mapStore.importJSON(data)
+        if ok {
+            onMapSnapshot?(mapStore.renderSnapshot())
+        }
+        return ok
     }
 
     func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
@@ -39,7 +116,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        // Throttle depth processing to ~16 Hz to leave headroom for Vision Neural Engine inference.
         let timestamp = frame.timestamp
         guard timestamp - lastFrameTimestamp >= 0.060 else { return }
         lastFrameTimestamp = timestamp
@@ -48,6 +124,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         guard let basis = CorridorAnalyzer.cameraBasis(from: frame.camera.transform) else { return }
 
         latestCameraY = basis.position.y
+        latestBasis = basis
 
         let trackingGood: Bool
         if case .normal = frame.camera.trackingState {
@@ -56,7 +133,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             trackingGood = false
         }
 
-        // 1. Run Vision person recognition (~5.5 Hz) fused with LiDAR torso depth.
+        // 1. Vision person detection (~5.5 Hz) fused with LiDAR torso depth.
         let detectedPeople = visionRecognizer.detectPeopleIfNeeded(
             capturedImage: frame.capturedImage,
             depthData: depthData,
@@ -74,7 +151,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             cameraTransform: frame.camera.transform
         )
 
-        // 3. Analyze corridor obstacles, drop-offs, open path, people, and hard/soft material tags.
+        // 3. Analyze corridor with priority: User Spatial Corrections > Vision Learned/Labels > ARKit Mesh.
         let snapshot = analyzer.analyze(
             worldPoints: points,
             basis: basis,
@@ -82,22 +159,54 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             surfaceLookup: { [weak self] pt in
                 self?.meshTracker.lookupSurface(near: pt) ?? .unknown
             },
-            hardnessLookup: { [weak self] pt, kind in
-                self?.visionRecognizer.lookupHardness(near: pt, meshKind: kind, timestamp: timestamp)
-                    ?? kind.defaultHardness
+            identityLookup: { [weak self] pt, meshKind in
+                guard let self else {
+                    return ObjectIdentity(name: meshKind.spokenNoun, hardness: meshKind.defaultHardness)
+                }
+                if let mapped = self.mapStore.lookupObject(near: pt) {
+                    return mapped
+                }
+                return self.visionRecognizer.lookupIdentity(near: pt, meshKind: meshKind, timestamp: timestamp)
             },
             detectedPeople: detectedPeople,
             trackingGood: trackingGood
         )
 
-        // 4. Periodically refine Hard vs. Soft classification (~3.3 Hz) on the closest active obstacle.
-        visionRecognizer.classifyNearestObstacleIfNeeded(
+        // 4. Periodically classify nearest obstacle & capture center visual fingerprint for user learning.
+        visionRecognizer.classifyAndLearnIfNeeded(
             snapshot: snapshot,
             capturedImage: frame.capturedImage,
             intrinsics: frame.camera.intrinsics,
             cameraTransform: frame.camera.transform,
-            timestamp: timestamp
+            timestamp: timestamp,
+            onNewIdentity: { [weak self] worldPt, identity in
+                self?.mapStore.upsertAutoObject(at: worldPt, identity: identity)
+            }
         )
+
+        // 5. Continuously build the 2D occupancy floorplan when tracking is healthy.
+        if trackingGood {
+            let floorY = snapshot.estimatedFloorY ?? (basis.position.y - analyzer.config.defaultCameraHeightMeters)
+            mapStore.ingestFrame(
+                worldPoints: points,
+                basis: basis,
+                floorY: floorY,
+                hardnessForPoint: { [weak self] pt in
+                    guard let self else { return .unknown }
+                    if let mapped = self.mapStore.lookupObject(near: pt, maxHorizontalRadius: 0.55) {
+                        return mapped.hardness
+                    }
+                    let meshKind = self.meshTracker.lookupSurface(near: pt, maxRadiusMeters: 0.40)
+                    return self.visionRecognizer.lookupIdentity(near: pt, meshKind: meshKind, timestamp: timestamp).hardness
+                }
+            )
+
+            // Publish map snapshots to UI at ~5 Hz to keep rendering smooth and battery-friendly.
+            if timestamp - lastMapPublishTimestamp >= 0.20 {
+                lastMapPublishTimestamp = timestamp
+                onMapSnapshot?(mapStore.renderSnapshot())
+            }
+        }
 
         onSnapshot?(snapshot)
     }
@@ -117,10 +226,11 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
                 meshAnchors.append(mesh)
             } else if let plane = anchor as? ARPlaneAnchor, plane.alignment == .horizontal {
                 let planeY = plane.transform.columns.3.y
-                let isLikelyFloor = (plane.classification == .floor) || (latestCameraY - planeY >= 0.65)
-                if isLikelyFloor {
-                    analyzer.updateFloorPlaneY(planeY)
-                }
+                analyzer.updateFloorPlaneY(
+                    planeY,
+                    isExplicitFloor: plane.classification == .floor,
+                    cameraY: latestCameraY
+                )
             }
         }
         if !meshAnchors.isEmpty {
@@ -128,7 +238,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         }
     }
 
-    /// Unprojects subsampled LiDAR depth pixels into gravity-aligned world coordinates.
     private func extractWorldPoints(
         depthData: ARDepthData,
         capturedImage: CVPixelBuffer,
@@ -195,17 +304,20 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 }
 
-/// Orchestrates ARKit LiDAR capture, Vision recognition, and real-time stereo audio/haptic/voice output.
+/// Orchestrates ARKit LiDAR capture, live 2D mapping, Vision recognition, user object teaching, and stereo audio.
 @MainActor
 final class NavigationCoordinator: ObservableObject {
     @Published private(set) var snapshot: SpatialSnapshot = .empty
+    @Published private(set) var mapSnapshot: MapRenderSnapshot = .empty
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var isPaused: Bool = false
     @Published var feedbackMode: FeedbackMode = .sonarOnly
+    @Published var isHeadingUpMap: Bool = true
+    @Published var pendingCorrection: PendingObjectCorrection?
     @Published private(set) var isHeadphonesConnected: Bool = false
     @Published private(set) var hardwareSupported: Bool = true
     @Published private(set) var statusBanner: String = "Initializing LiDAR..."
-    @Published private(set) var lastSpokenCue: String = "Sonar Only active · Tap anywhere for voice summary."
+    @Published private(set) var lastSpokenCue: String = "Sonar Only · Swipe down from top to label an object."
 
     private let session = ARSession()
     private let processor = LiDARSessionProcessor()
@@ -213,6 +325,16 @@ final class NavigationCoordinator: ObservableObject {
     private let audioEngine = SpatialAudioEngine()
     private let hapticEngine = HapticFeedbackEngine()
     private let voiceGuide = VoiceGuide()
+
+    private var mapJSONURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("clearpath_map.json")
+    }
+
+    private var worldMapURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("clearpath_worldmap.bin")
+    }
 
     init() {
         let hasSmoothed = ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
@@ -225,6 +347,11 @@ final class NavigationCoordinator: ObservableObject {
         processor.onSnapshot = { [weak self] newSnapshot in
             Task { @MainActor [weak self] in
                 self?.handleSnapshot(newSnapshot)
+            }
+        }
+        processor.onMapSnapshot = { [weak self] newMap in
+            Task { @MainActor [weak self] in
+                self?.mapSnapshot = newMap
             }
         }
         processor.onInterruptionChanged = { [weak self] interrupted in
@@ -249,7 +376,7 @@ final class NavigationCoordinator: ObservableObject {
         isHeadphonesConnected = audioEngine.isHeadphonesConnected
     }
 
-    func start() {
+    func start(initialWorldMap: ARWorldMap? = nil) {
         guard hardwareSupported else {
             statusBanner = "LiDAR scanner required (iPhone 12 Pro or newer)."
             return
@@ -269,13 +396,19 @@ final class NavigationCoordinator: ObservableObject {
             config.sceneReconstruction = .meshWithClassification
         }
 
-        session.run(config, options: [.resetTracking, .removeExistingAnchors])
-        audioEngine.start()
+        if let worldMap = initialWorldMap {
+            config.initialWorldMap = worldMap
+        }
+
+        session.run(config, options: initialWorldMap == nil ? [.resetTracking, .removeExistingAnchors] : [.resetTracking])
+        if feedbackMode.sonarEnabled {
+            audioEngine.start()
+        }
         hapticEngine.prepareEngine()
 
         isRunning = true
         isPaused = false
-        statusBanner = "Scanning — hold phone at chest height, tilted slightly down."
+        statusBanner = initialWorldMap == nil ? "Scanning & mapping..." : "Relocalizing saved map..."
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
@@ -335,6 +468,92 @@ final class NavigationCoordinator: ObservableObject {
         voiceGuide.speakImmediately("Floor recalibrated.")
     }
 
+    func clearEnvironmentMap() {
+        hapticEngine.playGestureConfirm()
+        processor.clearMap()
+        voiceGuide.speakImmediately("Map cleared.")
+    }
+
+    func saveEnvironmentMap() {
+        hapticEngine.playGestureConfirm()
+        if let jsonData = processor.exportMapJSON() {
+            try? jsonData.write(to: mapJSONURL, options: .atomic)
+        }
+        session.getCurrentWorldMap { [weak self] worldMap, _ in
+            guard let self else { return }
+            if let worldMap,
+               let archived = try? NSKeyedArchiver.archivedData(withRootObject: worldMap, requiringSecureCoding: true) {
+                try? archived.write(to: self.worldMapURL, options: .atomic)
+            }
+            Task { @MainActor [weak self] in
+                self?.voiceGuide.speakImmediately("Map saved.")
+                self?.statusBanner = "Map saved to device."
+            }
+        }
+    }
+
+    func loadSavedEnvironmentMap() {
+        hapticEngine.playGestureConfirm()
+        var loadedAnything = false
+        if let jsonData = try? Data(contentsOf: mapJSONURL) {
+            loadedAnything = processor.importMapJSON(jsonData)
+        }
+        if let worldData = try? Data(contentsOf: worldMapURL),
+           let worldMap = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: worldData) {
+            start(initialWorldMap: worldMap)
+            voiceGuide.speakImmediately("Saved map loaded. Look around slowly to relocalize.")
+        } else if loadedAnything {
+            voiceGuide.speakImmediately("Saved labels loaded.")
+        } else {
+            voiceGuide.speakImmediately("No saved map found yet.")
+        }
+    }
+
+    /// Snapshots the object currently straight ahead so the user can correct/teach it via text.
+    func beginObjectCorrection() {
+        hapticEngine.playGestureConfirm()
+        let center = snapshot.sectors[Sector.center.rawValue]
+        let worldPt = center.representativeWorldPoint ?? processor.fallbackPointAhead(distance: min(center.distanceMeters, 1.5))
+        let featurePrint = processor.latestCenterFeaturePrint()
+        let suggestedName = (center.label == "clear" || center.label == "object") ? "" : center.label
+        let suggestedHardness: SurfaceHardness = (center.hardness == .unknown) ? .hard : center.hardness
+
+        pendingCorrection = PendingObjectCorrection(
+            worldPoint: worldPt,
+            distanceMeters: center.distanceMeters,
+            currentDescription: center.proximity == .clear
+                ? "Nothing close straight ahead"
+                : "\(center.qualitativeDescription) at \(CueFormatter.formattedMeters(center.distanceMeters))",
+            initialName: suggestedName,
+            initialHardness: suggestedHardness,
+            featurePrint: featurePrint
+        )
+    }
+
+    func submitObjectCorrection(
+        pending: PendingObjectCorrection,
+        name: String,
+        materialDescriptor: String?,
+        hardness: SurfaceHardness
+    ) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pendingCorrection = nil
+            return
+        }
+
+        processor.commitUserCorrection(
+            at: pending.worldPoint,
+            name: trimmed,
+            materialDescriptor: materialDescriptor,
+            hardness: hardness,
+            featurePrint: pending.featurePrint
+        )
+        pendingCorrection = nil
+        audioEngine.playSampleTone(hardness: hardness, azimuthRadians: 0)
+        voiceGuide.speakImmediately("Learned \(trimmed), \(hardness.displayName.lowercased()).")
+    }
+
     func previewTone(hardness: SurfaceHardness, azimuthRadians: Float = 0) {
         audioEngine.playSampleTone(hardness: hardness, azimuthRadians: azimuthRadians)
     }
@@ -342,7 +561,7 @@ final class NavigationCoordinator: ObservableObject {
     private func handleSnapshot(_ newSnapshot: SpatialSnapshot) {
         self.snapshot = newSnapshot
 
-        guard isRunning, !isPaused else { return }
+        guard isRunning, !isPaused, pendingCorrection == nil else { return }
 
         if !newSnapshot.trackingGood {
             statusBanner = "Warming up tracking — move phone gently."

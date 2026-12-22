@@ -56,7 +56,7 @@ public enum ProximityLevel: Int, Comparable, Sendable {
     }
 }
 
-public enum SurfaceKind: String, Sendable {
+public enum SurfaceKind: String, Codable, Sendable {
     case unknown
     case person
     case wall
@@ -69,7 +69,7 @@ public enum SurfaceKind: String, Sendable {
 
     public var spokenNoun: String {
         switch self {
-        case .unknown: return "obstacle"
+        case .unknown: return "object"
         case .person: return "person"
         case .wall: return "wall"
         case .door: return "door"
@@ -81,7 +81,6 @@ public enum SurfaceKind: String, Sendable {
         }
     }
 
-    /// Default material hardness inferred from ARKit mesh classification before Vision refinement.
     public var defaultHardness: SurfaceHardness {
         switch self {
         case .person:
@@ -97,11 +96,13 @@ public enum SurfaceKind: String, Sendable {
 }
 
 /// Acoustic material category used to pick distinct 3D spatial sonar timbres.
-public enum SurfaceHardness: String, Sendable {
+public enum SurfaceHardness: String, Codable, CaseIterable, Identifiable, Sendable {
     case hard
     case soft
     case person
     case unknown
+
+    public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
@@ -109,6 +110,50 @@ public enum SurfaceHardness: String, Sendable {
         case .soft: return "Soft"
         case .person: return "Person"
         case .unknown: return "Object"
+        }
+    }
+}
+
+/// Rich object identity fused from user corrections, Apple Vision labels, and ARKit mesh classification.
+public struct ObjectIdentity: Sendable, Equatable {
+    public let name: String
+    public let materialDescriptor: String?
+    public let hardness: SurfaceHardness
+    public let isUserCorrected: Bool
+
+    public init(
+        name: String,
+        materialDescriptor: String? = nil,
+        hardness: SurfaceHardness,
+        isUserCorrected: Bool = false
+    ) {
+        self.name = name
+        self.materialDescriptor = materialDescriptor
+        self.hardness = hardness
+        self.isUserCorrected = isUserCorrected
+    }
+}
+
+/// Qualitative 3D shape attributes inferred from LiDAR cluster geometry.
+public struct ShapeDescriptor: Sendable, Equatable {
+    public let heightMeters: Float
+    public let widthMeters: Float
+    public let sizeAdjective: String?
+
+    public init(heightMeters: Float, widthMeters: Float) {
+        self.heightMeters = heightMeters
+        self.widthMeters = widthMeters
+
+        if heightMeters >= 1.55 {
+            self.sizeAdjective = "tall"
+        } else if heightMeters > 0.12 && heightMeters <= 0.68 {
+            self.sizeAdjective = "low"
+        } else if widthMeters >= 1.15 {
+            self.sizeAdjective = "wide"
+        } else if widthMeters > 0.05 && widthMeters <= 0.35 {
+            self.sizeAdjective = "narrow"
+        } else {
+            self.sizeAdjective = nil
         }
     }
 }
@@ -196,7 +241,7 @@ public enum FeedbackMode: String, CaseIterable, Identifiable, Sendable {
 public struct CorridorConfig: Sendable {
     public var stopDistanceMeters: Float = 0.70
     public var cautionDistanceMeters: Float = 1.35
-    public var noticeDistanceMeters: Float = 2.40
+    public var noticeDistanceMeters: Float = 2.60
     public var maxScanRangeMeters: Float = 4.50
     public var minScanRangeMeters: Float = 0.25
 
@@ -205,23 +250,24 @@ public struct CorridorConfig: Sendable {
     public var maxObstacleHeightAboveFloor: Float = 2.05
 
     /// Fallback camera height above the floor before a floor plane is detected.
-    public var defaultCameraHeightMeters: Float = 1.15
+    public var defaultCameraHeightMeters: Float = 1.18
 
-    /// Drop-off detection corridor parameters.
-    public var dropOffDepthBelowFloor: Float = -0.18
+    /// Strict drop-off detection parameters to avoid false positives from furniture or lighting.
+    public var dropOffDepthBelowFloor: Float = -0.26
     public var dropOffCorridorHalfWidth: Float = 0.42
-    public var dropOffMinForward: Float = 0.65
-    public var dropOffMaxForward: Float = 2.25
-    public var dropOffMinSamples: Int = 6
-    public var dropOffConfirmFrames: Int = 3
+    public var dropOffMinForward: Float = 0.70
+    public var dropOffMaxForward: Float = 2.10
+    public var dropOffMinSamples: Int = 18
+    public var dropOffMaxVisibleFloorSamples: Int = 6
+    public var dropOffConfirmFrames: Int = 5
 
     /// Low step / threshold / bottom-stair detection band.
-    public var stepUpMinHeight: Float = 0.11
+    public var stepUpMinHeight: Float = 0.12
     public var stepUpMaxHeight: Float = 0.34
     public var stepUpMinForward: Float = 0.45
-    public var stepUpMaxForward: Float = 1.90
-    public var stepUpMinSamples: Int = 5
-    public var stepUpConfirmFrames: Int = 3
+    public var stepUpMaxForward: Float = 1.85
+    public var stepUpMinSamples: Int = 8
+    public var stepUpConfirmFrames: Int = 4
 
     /// Minimum obstacle samples in a sector/bin to suppress single-pixel noise.
     public var minSamplesPerSector: Int = 4
@@ -256,6 +302,11 @@ public struct CameraHeadingBasis: Sendable {
         pitchRadians * 180.0 / .pi
     }
 
+    /// World-space heading angle in radians on the XZ plane (`atan2(forward.x, -forward.z)`).
+    public var yawRadians: Float {
+        atan2(horizontalForward.x, -horizontalForward.z)
+    }
+
     public init(
         position: SIMD3<Float>,
         horizontalForward: SIMD3<Float>,
@@ -276,6 +327,9 @@ public struct SectorReading: Sendable, Identifiable {
     public let azimuthRadians: Float
     public let surfaceKind: SurfaceKind
     public let hardness: SurfaceHardness
+    public let label: String
+    public let qualitativeDescription: String
+    public let isUserCorrected: Bool
     public let proximity: ProximityLevel
     public let sampleCount: Int
     public let representativeWorldPoint: SIMD3<Float>?
@@ -286,6 +340,9 @@ public struct SectorReading: Sendable, Identifiable {
         azimuthRadians: Float,
         surfaceKind: SurfaceKind,
         hardness: SurfaceHardness = .unknown,
+        label: String? = nil,
+        qualitativeDescription: String? = nil,
+        isUserCorrected: Bool = false,
         proximity: ProximityLevel,
         sampleCount: Int,
         representativeWorldPoint: SIMD3<Float>? = nil
@@ -295,6 +352,10 @@ public struct SectorReading: Sendable, Identifiable {
         self.azimuthRadians = azimuthRadians
         self.surfaceKind = surfaceKind
         self.hardness = hardness
+        let resolvedLabel = label ?? surfaceKind.spokenNoun
+        self.label = resolvedLabel
+        self.qualitativeDescription = qualitativeDescription ?? resolvedLabel
+        self.isUserCorrected = isUserCorrected
         self.proximity = proximity
         self.sampleCount = sampleCount
         self.representativeWorldPoint = representativeWorldPoint
@@ -303,6 +364,8 @@ public struct SectorReading: Sendable, Identifiable {
 
 public struct SpatialSnapshot: Sendable {
     public let timestamp: TimeInterval
+    public let userPositionXZ: SIMD2<Float>
+    public let userYawRadians: Float
     public let sectors: [SectorReading]
     public let centerDistanceMeters: Float
     public let nearestDistanceMeters: Float
@@ -325,6 +388,8 @@ public struct SpatialSnapshot: Sendable {
 
     public static let empty = SpatialSnapshot(
         timestamp: 0,
+        userPositionXZ: SIMD2<Float>(0, 0),
+        userYawRadians: 0,
         sectors: Sector.allCases.map {
             SectorReading(
                 sector: $0,

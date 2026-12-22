@@ -1,12 +1,12 @@
 import Foundation
 import simd
 
-/// Gravity-aligned 3D corridor, drop-off, step-up, person, and open-path analyzer.
-/// Pure Swift + simd so it runs both on-device with ARKit LiDAR frames and in native macOS unit tests.
+/// Gravity-aligned 3D corridor, drop-off, step-up, person, qualitative shape, and open-path analyzer.
 public final class CorridorAnalyzer {
     public let config: CorridorConfig
 
     private var anchoredFloorY: Float?
+    private var hasExplicitFloorAnchor: Bool = false
     private var estimatedFloorY: Float?
     private var consecutiveDropOffFrames: Int = 0
     private var consecutiveStepUpFrames: Int = 0
@@ -19,23 +19,48 @@ public final class CorridorAnalyzer {
 
     public func resetFloorCalibration() {
         anchoredFloorY = nil
+        hasExplicitFloorAnchor = false
         estimatedFloorY = nil
         consecutiveDropOffFrames = 0
         consecutiveStepUpFrames = 0
     }
 
     /// Incorporates a detected horizontal floor plane from ARKit (`ARPlaneAnchor`).
-    public func updateFloorPlaneY(_ planeY: Float) {
-        if let existing = anchoredFloorY {
-            anchoredFloorY = existing * 0.7 + planeY * 0.3
-        } else {
-            anchoredFloorY = planeY
+    /// Prefers explicit `.floor` planes and always guards against higher tabletop/seat planes overriding the floor.
+    public func updateFloorPlaneY(_ planeY: Float, isExplicitFloor: Bool = true, cameraY: Float? = nil) {
+        if let camY = cameraY {
+            let dropFromCamera = camY - planeY
+            // Ignore planes less than 0.85m below camera (almost always tabletops, counters, or couch seats)
+            // and ignore absurdly deep planes (> 2.2m below handheld camera).
+            guard dropFromCamera >= 0.85, dropFromCamera <= 2.20 else { return }
         }
-        estimatedFloorY = anchoredFloorY
+
+        if isExplicitFloor {
+            if let existing = anchoredFloorY, hasExplicitFloorAnchor {
+                // Prefer the lower floor plane unless the user clearly walked upstairs (handled by cameraY check).
+                if planeY <= existing + 0.12 {
+                    anchoredFloorY = min(existing, planeY) * 0.7 + planeY * 0.3
+                }
+            } else {
+                anchoredFloorY = planeY
+                hasExplicitFloorAnchor = true
+            }
+            estimatedFloorY = anchoredFloorY
+        } else if !hasExplicitFloorAnchor {
+            // Unclassified horizontal plane: only adopt it if it is LOWER than our current estimate.
+            if let existing = anchoredFloorY {
+                if planeY < existing {
+                    anchoredFloorY = planeY
+                    estimatedFloorY = planeY
+                }
+            } else {
+                anchoredFloorY = planeY
+                estimatedFloorY = planeY
+            }
+        }
     }
 
     /// Builds a gravity-aligned horizontal walking basis from an ARKit camera transform.
-    /// In ARKit, world +Y points straight up (against gravity) and camera forward is -Z.
     public static func cameraBasis(from cameraTransform: simd_float4x4) -> CameraHeadingBasis? {
         let pos = SIMD3<Float>(
             cameraTransform.columns.3.x,
@@ -77,7 +102,6 @@ public final class CorridorAnalyzer {
     }
 
     /// Unprojects a depth pixel `(du, dv)` from ARKit's landscape-right depth buffer into world space.
-    /// Image `u` runs along camera +X, image `v` runs along camera -Y, and depth runs along camera -Z.
     @inline(__always)
     public static func unprojectDepthPixel(
         du: Int,
@@ -108,7 +132,7 @@ public final class CorridorAnalyzer {
         return SIMD3<Float>(world4.x, world4.y, world4.z)
     }
 
-    /// Maps upright portrait Vision normalized coordinates `(vx, vy)` (origin bottom-left: vx left->right, vy bottom->top)
+    /// Maps upright portrait Vision normalized coordinates `(vx, vy)` (origin bottom-left)
     /// into raw landscape-right depth buffer pixel coordinates `(du, dv)`.
     @inline(__always)
     public static func portraitNormalizedToDepthPixel(
@@ -125,7 +149,6 @@ public final class CorridorAnalyzer {
     }
 
     /// Projects a 3D world point onto upright portrait Vision normalized coordinates `(vx, vy)` (origin bottom-left).
-    /// Returns `nil` if the point is behind the camera or outside the frame.
     public static func worldPointToPortraitNormalized(
         worldPoint: SIMD3<Float>,
         imageWidth: Int,
@@ -155,13 +178,13 @@ public final class CorridorAnalyzer {
         return (vx: vx, vy: vy)
     }
 
-    /// Analyzes gravity-aligned 3D points and optional Vision person/material hints into a SpatialSnapshot.
+    /// Analyzes gravity-aligned 3D points, Vision/user-corrected identities, and detected people.
     public func analyze(
         worldPoints: [SIMD3<Float>],
         basis: CameraHeadingBasis,
         timestamp: TimeInterval,
         surfaceLookup: ((SIMD3<Float>) -> SurfaceKind)? = nil,
-        hardnessLookup: ((SIMD3<Float>, SurfaceKind) -> SurfaceHardness)? = nil,
+        identityLookup: ((SIMD3<Float>, SurfaceKind) -> ObjectIdentity)? = nil,
         detectedPeople: [DetectedPerson] = [],
         trackingGood: Bool = true
     ) -> SpatialSnapshot {
@@ -176,15 +199,22 @@ public final class CorridorAnalyzer {
         }
 
         let floorY = resolveFloorY(worldPoints: worldPoints, basis: basis)
+        // Only trust drop-off detection once we have a genuine calibrated floor height.
         let hasConfidentFloor = (anchoredFloorY != nil) || (estimatedFloorY != nil)
 
-        var sectorDistances: [[(dist: Float, point: SIMD3<Float>, azimuth: Float)]] = Array(
-            repeating: [],
-            count: Sector.allCases.count
-        )
+        struct SectorSample {
+            let dist: Float
+            let point: SIMD3<Float>
+            let azimuth: Float
+            let right: Float
+            let heightAboveFloor: Float
+        }
+
+        var sectorSamples: [[SectorSample]] = Array(repeating: [], count: Sector.allCases.count)
         var polarBinDistances: [[Float]] = Array(repeating: [], count: Self.polarBinCount)
 
-        var dropOffCount = 0
+        var dropOffDeepCount = 0
+        var visibleNormalFloorCount = 0
         var stepUpLowCount = 0
         var centerMidWallCount = 0
 
@@ -210,17 +240,20 @@ public final class CorridorAnalyzer {
 
             let heightAboveFloor = point.y - floorY
 
-            // 1. Check drop-off / stairs going down directly in front of the user.
+            // 1. Strict drop-off vs. normal floor check directly in front of the user.
             if hasConfidentFloor,
                tiltStatus != .tooHigh,
                abs(right) <= config.dropOffCorridorHalfWidth,
                forward >= config.dropOffMinForward,
-               forward <= config.dropOffMaxForward,
-               heightAboveFloor < config.dropOffDepthBelowFloor {
-                dropOffCount += 1
+               forward <= config.dropOffMaxForward {
+                if heightAboveFloor < config.dropOffDepthBelowFloor {
+                    dropOffDeepCount += 1
+                } else if abs(heightAboveFloor) <= 0.14 {
+                    visibleNormalFloorCount += 1
+                }
             }
 
-            // 2. Check low step-up / bottom stair / curb directly ahead.
+            // 2. Low step-up / bottom stair / curb check.
             if abs(right) <= config.dropOffCorridorHalfWidth,
                forward >= config.stepUpMinForward,
                forward <= config.stepUpMaxForward {
@@ -231,23 +264,31 @@ public final class CorridorAnalyzer {
                 }
             }
 
-            // 3. Body-corridor obstacle filtering (ignores floor and overhead ceiling).
+            // 3. Body-corridor obstacle filtering.
             guard heightAboveFloor >= config.minObstacleHeightAboveFloor,
                   heightAboveFloor <= config.maxObstacleHeightAboveFloor else {
                 continue
             }
 
             if let sector = Sector.from(azimuthRadians: azimuth) {
-                sectorDistances[sector.rawValue].append((horizDist, point, azimuth))
+                sectorSamples[sector.rawValue].append(
+                    SectorSample(
+                        dist: horizDist,
+                        point: point,
+                        azimuth: azimuth,
+                        right: right,
+                        heightAboveFloor: heightAboveFloor
+                    )
+                )
             }
 
-            let deg = azimuth * 180.0 / .pi // -45 ... +45
+            let deg = azimuth * 180.0 / .pi
             let normalized = (deg + 45.0) / 90.0
             let binIdx = max(0, min(Self.polarBinCount - 1, Int(normalized * Float(Self.polarBinCount))))
             polarBinDistances[binIdx].append(horizDist)
         }
 
-        // Index detected people by their closest sector so people are accurately labeled and heard.
+        // Index detected people by their closest sector.
         var closestPersonBySector: [Sector: DetectedPerson] = [:]
         var overallNearestPerson: DetectedPerson?
         for person in detectedPeople {
@@ -267,12 +308,12 @@ public final class CorridorAnalyzer {
             }
         }
 
-        // Compute noise-resistant sector readings (8th percentile near-minimum) + person/material fusion.
+        // Compute noise-resistant sector readings + qualitative geometry + user/Vision identity fusion.
         var sectorReadings: [SectorReading] = []
         sectorReadings.reserveCapacity(Sector.allCases.count)
 
         for sector in Sector.allCases {
-            var entries = sectorDistances[sector.rawValue]
+            var entries = sectorSamples[sector.rawValue]
             let personInSector = closestPersonBySector[sector]
 
             if entries.count < config.minSamplesPerSector {
@@ -284,6 +325,9 @@ public final class CorridorAnalyzer {
                             azimuthRadians: person.azimuthRadians,
                             surfaceKind: .person,
                             hardness: .person,
+                            label: "person",
+                            qualitativeDescription: "person",
+                            isUserCorrected: false,
                             proximity: config.proximity(for: person.distanceMeters),
                             sampleCount: 1,
                             representativeWorldPoint: person.worldPosition
@@ -297,6 +341,9 @@ public final class CorridorAnalyzer {
                             azimuthRadians: sector.centerAzimuthRadians,
                             surfaceKind: .unknown,
                             hardness: .unknown,
+                            label: "clear",
+                            qualitativeDescription: "clear",
+                            isUserCorrected: false,
                             proximity: .clear,
                             sampleCount: entries.count,
                             representativeWorldPoint: nil
@@ -306,11 +353,21 @@ public final class CorridorAnalyzer {
             } else {
                 entries.sort { $0.dist < $1.dist }
                 let idx = min(entries.count - 1, max(0, Int(Float(entries.count) * 0.08)))
-                let representative = entries[idx]
+                let rep = entries[idx]
 
-                // If Vision detected a person in this sector at roughly the same (or closer) distance, prefer Person!
-                if let person = personInSector, person.distanceMeters <= representative.dist + 0.45 {
-                    let fusedDist = min(person.distanceMeters, representative.dist)
+                // Compute qualitative height & width of the front-most object cluster (within +0.35m of rep.dist).
+                var maxH: Float = 0
+                var minRight: Float = rep.right
+                var maxRight: Float = rep.right
+                for s in entries where s.dist <= rep.dist + 0.35 {
+                    if s.heightAboveFloor > maxH { maxH = s.heightAboveFloor }
+                    if s.right < minRight { minRight = s.right }
+                    if s.right > maxRight { maxRight = s.right }
+                }
+                let shape = ShapeDescriptor(heightMeters: maxH, widthMeters: maxRight - minRight)
+
+                if let person = personInSector, person.distanceMeters <= rep.dist + 0.45 {
+                    let fusedDist = min(person.distanceMeters, rep.dist)
                     sectorReadings.append(
                         SectorReading(
                             sector: sector,
@@ -318,24 +375,34 @@ public final class CorridorAnalyzer {
                             azimuthRadians: person.azimuthRadians,
                             surfaceKind: .person,
                             hardness: .person,
+                            label: "person",
+                            qualitativeDescription: "person",
+                            isUserCorrected: false,
                             proximity: config.proximity(for: fusedDist),
                             sampleCount: entries.count,
                             representativeWorldPoint: person.worldPosition
                         )
                     )
                 } else {
-                    let surface = surfaceLookup?(representative.point) ?? .unknown
-                    let hardness = hardnessLookup?(representative.point, surface) ?? surface.defaultHardness
+                    let meshKind = surfaceLookup?(rep.point) ?? .unknown
+                    let identity = identityLookup?(rep.point, meshKind)
+                        ?? ObjectIdentity(name: meshKind.spokenNoun, materialDescriptor: nil, hardness: meshKind.defaultHardness)
+
+                    let qualitative = Self.composeQualitativeDescription(identity: identity, shape: shape)
+
                     sectorReadings.append(
                         SectorReading(
                             sector: sector,
-                            distanceMeters: representative.dist,
-                            azimuthRadians: representative.azimuth,
-                            surfaceKind: surface,
-                            hardness: hardness,
-                            proximity: config.proximity(for: representative.dist),
+                            distanceMeters: rep.dist,
+                            azimuthRadians: rep.azimuth,
+                            surfaceKind: identity.hardness == .person ? .person : meshKind,
+                            hardness: identity.hardness,
+                            label: identity.name,
+                            qualitativeDescription: qualitative,
+                            isUserCorrected: identity.isUserCorrected,
+                            proximity: config.proximity(for: rep.dist),
                             sampleCount: entries.count,
-                            representativeWorldPoint: representative.point
+                            representativeWorldPoint: rep.point
                         )
                     )
                 }
@@ -361,16 +428,21 @@ public final class CorridorAnalyzer {
         let centerReading = sectorReadings[Sector.center.rawValue]
         let (bestAzimuth, bestDist) = findClearestHeading(polarBins: polarBins)
 
-        if dropOffCount >= config.dropOffMinSamples {
+        // Require substantial deep points AND absence of continuous normal floor ahead!
+        let looksLikeRealDropOff = (dropOffDeepCount >= config.dropOffMinSamples)
+            && (visibleNormalFloorCount <= config.dropOffMaxVisibleFloorSamples)
+            && (dropOffDeepCount > visibleNormalFloorCount * 2)
+
+        if looksLikeRealDropOff {
             consecutiveDropOffFrames = min(config.dropOffConfirmFrames + 2, consecutiveDropOffFrames + 1)
         } else {
-            consecutiveDropOffFrames = max(0, consecutiveDropOffFrames - 1)
+            consecutiveDropOffFrames = max(0, consecutiveDropOffFrames - 2)
         }
 
         let dropOffAlert: DropOffAlert
         if consecutiveDropOffFrames >= config.dropOffConfirmFrames {
             dropOffAlert = .confirmed
-        } else if consecutiveDropOffFrames >= 1 {
+        } else if consecutiveDropOffFrames >= 2 {
             dropOffAlert = .possible
         } else {
             dropOffAlert = .none
@@ -386,6 +458,8 @@ public final class CorridorAnalyzer {
 
         return SpatialSnapshot(
             timestamp: timestamp,
+            userPositionXZ: SIMD2<Float>(basis.position.x, basis.position.z),
+            userYawRadians: basis.yawRadians,
             sectors: sectorReadings,
             centerDistanceMeters: centerReading.distanceMeters,
             nearestDistanceMeters: nearestReading.distanceMeters,
@@ -407,13 +481,53 @@ public final class CorridorAnalyzer {
         )
     }
 
-    private func resolveFloorY(worldPoints: [SIMD3<Float>], basis: CameraHeadingBasis) -> Float {
-        if let anchored = anchoredFloorY {
-            return anchored
+    /// Combines size, material/hardness, and object name into a natural qualitative phrase
+    /// (e.g., `"low soft fabric couch"`, `"tall wooden bookshelf"`, `"narrow hard door"`).
+    public static func composeQualitativeDescription(identity: ObjectIdentity, shape: ShapeDescriptor) -> String {
+        if identity.hardness == .person {
+            return "person"
         }
 
-        let minPossibleFloor = basis.position.y - 1.75
-        let maxPossibleFloor = basis.position.y - 0.55
+        let lowerName = identity.name.lowercased()
+        var parts: [String] = []
+
+        if let size = shape.sizeAdjective, !lowerName.contains(size) && lowerName != "wall" {
+            parts.append(size)
+        }
+
+        if let mat = identity.materialDescriptor, !mat.isEmpty, !lowerName.contains(mat.lowercased()) {
+            parts.append(mat)
+        } else if !identity.isUserCorrected {
+            switch identity.hardness {
+            case .soft where !lowerName.contains("soft"):
+                parts.append("soft")
+            case .hard where lowerName == "object" || lowerName == "obstacle":
+                parts.append("hard")
+            default:
+                break
+            }
+        }
+
+        parts.append(identity.name)
+        return parts.joined(separator: " ")
+    }
+
+    private func resolveFloorY(worldPoints: [SIMD3<Float>], basis: CameraHeadingBasis) -> Float {
+        // If user climbed stairs so camera is now far above the anchored floor, allow recalibration upward.
+        if let anchored = anchoredFloorY {
+            let heightAboveAnchored = basis.position.y - anchored
+            if heightAboveAnchored >= 0.75 && heightAboveAnchored <= 2.10 {
+                return anchored
+            } else {
+                // User changed floor level (e.g. walked up/down stairs); re-estimate from scratch.
+                anchoredFloorY = nil
+                hasExplicitFloorAnchor = false
+            }
+        }
+
+        // Only consider points plausibly at floor level (0.85m to 1.85m below handheld camera).
+        let minPossibleFloor = basis.position.y - 1.85
+        let maxPossibleFloor = basis.position.y - 0.85
 
         var candidates: [Float] = []
         candidates.reserveCapacity(128)
@@ -422,18 +536,22 @@ public final class CorridorAnalyzer {
             if point.y >= minPossibleFloor && point.y <= maxPossibleFloor {
                 let delta = point - basis.position
                 let forward = simd_dot(delta, basis.horizontalForward)
-                if forward >= 0.6 && forward <= 2.6 {
+                if forward >= 0.65 && forward <= 2.8 {
                     candidates.append(point.y)
                 }
             }
         }
 
-        if candidates.count >= 20 {
+        if candidates.count >= 24 {
             candidates.sort()
-            let sampleY = candidates[Int(Float(candidates.count) * 0.10)]
+            // Take the 5th percentile lowest point so low furniture doesn't pull the floor upward.
+            let sampleY = candidates[Int(Float(candidates.count) * 0.05)]
             if let existing = estimatedFloorY {
-                if abs(sampleY - existing) < 0.25 {
-                    estimatedFloorY = existing * 0.85 + sampleY * 0.15
+                if sampleY < existing {
+                    // Quickly adjust downward if we see a lower real floor.
+                    estimatedFloorY = existing * 0.6 + sampleY * 0.4
+                } else if abs(sampleY - existing) < 0.15 {
+                    estimatedFloorY = existing * 0.90 + sampleY * 0.10
                 }
             } else {
                 estimatedFloorY = sampleY

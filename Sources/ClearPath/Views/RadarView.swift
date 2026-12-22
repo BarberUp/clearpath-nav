@@ -11,8 +11,8 @@ struct RadarView: View {
     var body: some View {
         GeometryReader { _ in
             Canvas { context, size in
-                let origin = CGPoint(x: size.width / 2, y: size.height - 26)
-                let maxRadius = min(size.width * 0.46, size.height - 44)
+                let origin = CGPoint(x: size.width / 2, y: size.height - 12)
+                let maxRadius = min(size.width * 0.46, size.height - 22)
 
                 // Draw range arcs (1m, 2m, 3m, 4m)
                 for ringMeters in [1.0, 2.0, 3.0, 4.0] {
@@ -31,16 +31,18 @@ struct RadarView: View {
                         lineWidth: ringMeters == 1.0 ? 1.5 : 1.0
                     )
 
-                    let labelPoint = CGPoint(
-                        x: origin.x + r * CGFloat(cos(-Double.pi / 4.0)) + 12,
-                        y: origin.y + r * CGFloat(sin(-Double.pi / 4.0))
-                    )
-                    context.draw(
-                        Text("\(Int(ringMeters))m")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundColor(.white.opacity(0.55)),
-                        at: labelPoint
-                    )
+                    if size.width > 180 {
+                        let labelPoint = CGPoint(
+                            x: origin.x + r * CGFloat(cos(-Double.pi / 4.0)) + 12,
+                            y: origin.y + r * CGFloat(sin(-Double.pi / 4.0))
+                        )
+                        context.draw(
+                            Text("\(Int(ringMeters))m")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.55)),
+                            at: labelPoint
+                        )
+                    }
                 }
 
                 // Draw 19 polar depth wedges from -45° to +45°

@@ -4,23 +4,14 @@ import Foundation
 import QuartzCore
 
 /// Multi-zone 3D spatial audio engine using AVAudioEnvironmentNode.
-/// Emits distinct stereo-located acoustic timbres simultaneously for Left, Center, and Right zones:
-/// - Hard objects: crisp, bright woody/glassy percussive knock
-/// - Soft objects: warm, cushioned, low-pitched mellow pulse
-/// - People: warm, friendly two-note harmonic chime
+/// - Center (straight ahead): continuous sonar ping frequency smoothly reflects exact distance (~1 Hz at 2.6m -> ~10 Hz at 0.35m).
+/// - Left & Right ears: quieter peripheral awareness pings for nearby side obstacles (< 1.45m).
+/// - Material timbres: Hard (crisp woody knock), Soft (warm muffled low pulse), Person (friendly two-note chime).
 final class SpatialAudioEngine: NSObject {
     private enum Zone: Int, CaseIterable {
         case left = 0
         case center = 1
         case right = 2
-
-        var staggerOffset: TimeInterval {
-            switch self {
-            case .left: return 0.0
-            case .center: return 0.06
-            case .right: return 0.12
-            }
-        }
     }
 
     private let engine = AVAudioEngine()
@@ -32,7 +23,6 @@ final class SpatialAudioEngine: NSObject {
 
     private let sampleRate: Double = 44_100
 
-    // Material-specific buffers indexed by ProximityLevel
     private var hardBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
     private var softBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
     private var personBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
@@ -100,7 +90,7 @@ final class SpatialAudioEngine: NSObject {
         isStarted = false
     }
 
-    /// Drives independent Left / Center / Right 3D stereo sonar pings matched to Hard, Soft, or Person timbres.
+    /// Drives continuous straight-ahead distance-frequency sonar plus gentler stereo side pings.
     func process(snapshot: SpatialSnapshot, enabled: Bool) {
         guard enabled, snapshot.trackingGood else { return }
         if !isStarted || !engine.isRunning {
@@ -109,26 +99,26 @@ final class SpatialAudioEngine: NSObject {
 
         let now = CACurrentMediaTime()
 
-        // High-priority descending chime for confirmed drop-offs.
         if snapshot.dropOff == .confirmed {
-            if now - lastDropOffTime >= 0.85 {
+            if now - lastDropOffTime >= 0.90 {
                 lastDropOffTime = now
                 playDropOffChime()
             }
             return
         }
 
-        // Collapse 5 sectors into 3 stereo zones (Left, Center, Right), keeping the closest reading per zone.
-        let leftReading = closer(snapshot.sectors[Sector.farLeft.rawValue], snapshot.sectors[Sector.left.rawValue])
+        // 1. CENTER (primary distance gauge): smooth continuous ping frequency straight ahead up to 2.6m.
         let centerReading = snapshot.sectors[Sector.center.rawValue]
+        scheduleCenterZone(reading: centerReading, now: now)
+
+        // 2. LEFT & RIGHT (quieter peripheral stereo awareness): only ping when within 1.45m or when a person is nearby.
+        let leftReading = closer(snapshot.sectors[Sector.farLeft.rawValue], snapshot.sectors[Sector.left.rawValue])
         let rightReading = closer(snapshot.sectors[Sector.right.rawValue], snapshot.sectors[Sector.farRight.rawValue])
 
-        scheduleZone(.left, reading: leftReading, player: leftPlayer, now: now)
-        scheduleZone(.center, reading: centerReading, player: centerPlayer, now: now)
-        scheduleZone(.right, reading: rightReading, player: rightPlayer, now: now)
+        scheduleSideZone(.left, reading: leftReading, player: leftPlayer, now: now)
+        scheduleSideZone(.right, reading: rightReading, player: rightPlayer, now: now)
     }
 
-    /// Plays a gentle upward chord spatialized toward the clearest open walking direction.
     func playOpenPathBeacon(azimuthRadians: Float) {
         if !isStarted || !engine.isRunning {
             start()
@@ -143,7 +133,6 @@ final class SpatialAudioEngine: NSObject {
         chimePlayer.scheduleBuffer(buffer, at: nil, options: [.interrupts], completionHandler: nil)
     }
 
-    /// Plays a preview tone in stereo space so the user can learn Hard vs. Soft vs. Person sounds.
     func playSampleTone(hardness: SurfaceHardness, azimuthRadians: Float = 0.0) {
         if !isStarted || !engine.isRunning {
             start()
@@ -166,28 +155,59 @@ final class SpatialAudioEngine: NSObject {
         a.distanceMeters <= b.distanceMeters ? a : b
     }
 
-    private func scheduleZone(
+    private func scheduleCenterZone(reading: SectorReading, now: TimeInterval) {
+        guard reading.distanceMeters <= 2.60, reading.proximity != .clear else { return }
+
+        // Continuous exponential distance-to-interval mapping:
+        // 2.60m -> ~0.96s (~1.0 Hz)
+        // 1.50m -> ~0.41s (~2.4 Hz)
+        // 0.90m -> ~0.19s (~5.2 Hz)
+        // 0.35m -> ~0.095s (~10.5 Hz)
+        let u = max(0.0, min(1.0, Double((reading.distanceMeters - 0.30) / 2.30)))
+        var interval = 0.095 + 0.87 * pow(u, 1.55)
+        if reading.hardness == .person {
+            // Leave room for the two-note person chime to breathe cleanly.
+            interval = max(0.20, interval * 1.15)
+        }
+
+        let lastTime = lastZonePingTime[.center] ?? 0
+        guard now - lastTime >= interval else { return }
+        lastZonePingTime[.center] = now
+
+        guard let buffer = bufferFor(hardness: reading.hardness, proximity: reading.proximity) else { return }
+
+        let dist = max(0.35, min(reading.distanceMeters, 2.8))
+        let az = reading.azimuthRadians
+        centerPlayer.position = AVAudio3DPoint(
+            x: sin(az) * dist,
+            y: reading.hardness == .person ? 0.12 : 0.0,
+            z: -cos(az) * dist
+        )
+        centerPlayer.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+    }
+
+    private func scheduleSideZone(
         _ zone: Zone,
         reading: SectorReading,
         player: AVAudioPlayerNode,
         now: TimeInterval
     ) {
-        guard reading.proximity != .clear else { return }
+        let sideRange: Float = (reading.hardness == .person) ? 2.10 : 1.45
+        guard reading.distanceMeters <= sideRange, reading.proximity != .clear else { return }
 
-        let interval = sonarInterval(
-            for: reading.distanceMeters,
-            level: reading.proximity,
-            hardness: reading.hardness
-        )
+        // Keep peripheral pings calmer so straight-ahead frequency remains crystal clear.
+        let u = max(0.0, min(1.0, Double((reading.distanceMeters - 0.35) / Double(sideRange - 0.35))))
+        let stagger: TimeInterval = (zone == .left) ? 0.04 : 0.11
+        let interval = 0.38 + 0.55 * u + stagger
+
         let lastTime = lastZonePingTime[zone] ?? 0
-        guard now - lastTime >= interval + zone.staggerOffset else { return }
+        guard now - lastTime >= interval else { return }
         lastZonePingTime[zone] = now
 
         guard let buffer = bufferFor(hardness: reading.hardness, proximity: reading.proximity) else { return }
 
-        // Exaggerate stereo separation slightly on headphones so Left/Center/Right feel unmistakably distinct.
-        let dist = max(0.35, min(reading.distanceMeters, 3.0))
-        let stereoAz = max(-Float.pi / 2.2, min(Float.pi / 2.2, reading.azimuthRadians * 1.35))
+        let dist = max(0.40, min(reading.distanceMeters, 2.6))
+        let stereoAz = max(-Float.pi / 2.1, min(Float.pi / 2.1, reading.azimuthRadians * 1.45))
         player.position = AVAudio3DPoint(
             x: sin(stereoAz) * dist,
             y: reading.hardness == .person ? 0.12 : 0.0,
@@ -215,30 +235,6 @@ final class SpatialAudioEngine: NSObject {
         chimePlayer.scheduleBuffer(buffer, at: nil, options: [.interrupts], completionHandler: nil)
     }
 
-    private func sonarInterval(
-        for distanceMeters: Float,
-        level: ProximityLevel,
-        hardness: SurfaceHardness
-    ) -> TimeInterval {
-        // People and soft items ping at a slightly gentler, more musical cadence than hard collision threats.
-        let cadenceScale: Double = (hardness == .soft) ? 1.18 : (hardness == .person ? 1.25 : 1.0)
-        let base: TimeInterval
-        switch level {
-        case .clear:
-            base = 2.0
-        case .notice:
-            let t = max(0, min(1, Double((distanceMeters - 1.35) / 1.05)))
-            base = 0.58 + t * 0.42
-        case .caution:
-            let t = max(0, min(1, Double((distanceMeters - 0.70) / 0.65)))
-            base = 0.28 + t * 0.26
-        case .stop:
-            let t = max(0, min(1, Double((distanceMeters - 0.25) / 0.45)))
-            base = 0.16 + t * 0.09
-        }
-        return base * cadenceScale
-    }
-
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
@@ -258,12 +254,18 @@ final class SpatialAudioEngine: NSObject {
             engine.connect(player, to: environment, format: monoFormat)
         }
 
+        // Keep center distance gauge prominent and side peripheral cues gentle.
+        centerPlayer.volume = 1.0
+        leftPlayer.volume = 0.50
+        rightPlayer.volume = 0.50
+        chimePlayer.volume = 0.95
+
         environment.listenerPosition = AVAudio3DPoint(x: 0, y: 0, z: 0)
         environment.listenerAngularOrientation = AVAudio3DAngularOrientation(yaw: 0, pitch: 0, roll: 0)
         environment.distanceAttenuationParameters.distanceAttenuationModel = .inverse
         environment.distanceAttenuationParameters.referenceDistance = 0.60
         environment.distanceAttenuationParameters.maximumDistance = 4.2
-        environment.distanceAttenuationParameters.rolloffFactor = 1.20
+        environment.distanceAttenuationParameters.rolloffFactor = 1.15
 
         engine.connect(environment, to: engine.mainMixerNode, format: nil)
         engine.mainMixerNode.outputVolume = 0.92
@@ -312,32 +314,30 @@ final class SpatialAudioEngine: NSObject {
     }
 
     private func setupBuffers() {
-        // 1. HARD objects: crisp, woody/glassy click-knock (fast 1.5ms attack + bright inharmonic partial).
-        hardBuffers[.notice] = makeHardKnockBuffer(fundamental: 587.33, duration: 0.052, gain: 0.28)
-        hardBuffers[.caution] = makeHardKnockBuffer(fundamental: 783.99, duration: 0.048, gain: 0.36)
-        hardBuffers[.stop] = makeHardKnockBuffer(fundamental: 1046.50, duration: 0.042, gain: 0.45)
+        // 1. HARD: crisp woody/glassy percussive tap
+        hardBuffers[.notice] = makeHardKnockBuffer(fundamental: 587.33, duration: 0.050, gain: 0.28)
+        hardBuffers[.caution] = makeHardKnockBuffer(fundamental: 783.99, duration: 0.045, gain: 0.36)
+        hardBuffers[.stop] = makeHardKnockBuffer(fundamental: 1046.50, duration: 0.038, gain: 0.45)
 
-        // 2. SOFT objects: warm, cushioned, muted low hum (slow 24ms soft swell, pure warm fundamental).
-        softBuffers[.notice] = makeSoftCushionBuffer(fundamental: 196.00, duration: 0.130, gain: 0.30)
-        softBuffers[.caution] = makeSoftCushionBuffer(fundamental: 246.94, duration: 0.115, gain: 0.36)
-        softBuffers[.stop] = makeSoftCushionBuffer(fundamental: 311.13, duration: 0.095, gain: 0.44)
+        // 2. SOFT: warm, pillowy, low-pitched muffled pulse
+        softBuffers[.notice] = makeSoftCushionBuffer(fundamental: 196.00, duration: 0.125, gain: 0.32)
+        softBuffers[.caution] = makeSoftCushionBuffer(fundamental: 246.94, duration: 0.105, gain: 0.38)
+        softBuffers[.stop] = makeSoftCushionBuffer(fundamental: 311.13, duration: 0.085, gain: 0.45)
 
-        // 3. PERSON: friendly, unmistakable warm two-note musical chime.
-        personBuffers[.notice] = makeTwoToneBuffer(freq1: 440.00, freq2: 554.37, toneDuration: 0.068, gain: 0.30)
-        personBuffers[.caution] = makeTwoToneBuffer(freq1: 523.25, freq2: 659.25, toneDuration: 0.062, gain: 0.36)
-        personBuffers[.stop] = makeTwoToneBuffer(freq1: 587.33, freq2: 880.00, toneDuration: 0.055, gain: 0.44)
+        // 3. PERSON: warm two-note musical chime
+        personBuffers[.notice] = makeTwoToneBuffer(freq1: 440.00, freq2: 554.37, toneDuration: 0.065, gain: 0.30)
+        personBuffers[.caution] = makeTwoToneBuffer(freq1: 523.25, freq2: 659.25, toneDuration: 0.060, gain: 0.36)
+        personBuffers[.stop] = makeTwoToneBuffer(freq1: 587.33, freq2: 880.00, toneDuration: 0.052, gain: 0.44)
 
-        // 4. UNKNOWN objects: balanced warm marimba tone between hard and soft.
-        neutralBuffers[.notice] = makeMarimbaBuffer(fundamental: 392.00, duration: 0.075, gain: 0.25)
-        neutralBuffers[.caution] = makeMarimbaBuffer(fundamental: 523.25, duration: 0.065, gain: 0.32)
-        neutralBuffers[.stop] = makeMarimbaBuffer(fundamental: 739.99, duration: 0.055, gain: 0.40)
+        // 4. UNKNOWN: neutral marimba ping
+        neutralBuffers[.notice] = makeMarimbaBuffer(fundamental: 392.00, duration: 0.070, gain: 0.25)
+        neutralBuffers[.caution] = makeMarimbaBuffer(fundamental: 523.25, duration: 0.060, gain: 0.32)
+        neutralBuffers[.stop] = makeMarimbaBuffer(fundamental: 739.99, duration: 0.050, gain: 0.40)
 
-        // 5. Special cues
         dropOffBuffer = makeTwoToneBuffer(freq1: 880, freq2: 440, toneDuration: 0.095, gain: 0.46)
         openPathBuffer = makeTwoToneBuffer(freq1: 523.25, freq2: 783.99, toneDuration: 0.075, gain: 0.32)
     }
 
-    /// Crisp woody/glassy percussive tap for HARD objects (walls, doors, tables, counters).
     private func makeHardKnockBuffer(fundamental: Double, duration: Double, gain: Float) -> AVAudioPCMBuffer? {
         makeMonoBuffer(duration: duration) { t, _ in
             let attack = min(1.0, t / 0.0015)
@@ -350,11 +350,9 @@ final class SpatialAudioEngine: NSObject {
         }
     }
 
-    /// Warm, pillowy, low-pitched muffled tone for SOFT objects (couches, beds, pillows, curtains, plants).
     private func makeSoftCushionBuffer(fundamental: Double, duration: Double, gain: Float) -> AVAudioPCMBuffer? {
         makeMonoBuffer(duration: duration) { t, total in
-            // Smooth Hann-like raised-cosine soft swell so there is zero percussive click.
-            let attackDur = min(0.026, total * 0.30)
+            let attackDur = min(0.024, total * 0.30)
             let attack = t < attackDur ? 0.5 * (1.0 - cos(.pi * t / attackDur)) : 1.0
             let releaseStart = total * 0.35
             let decay = t <= releaseStart ? 1.0 : exp(-(t - releaseStart) / (total * 0.32))
@@ -364,7 +362,6 @@ final class SpatialAudioEngine: NSObject {
         }
     }
 
-    /// Neutral balanced marimba ping when material is unknown.
     private func makeMarimbaBuffer(fundamental: Double, duration: Double, gain: Float) -> AVAudioPCMBuffer? {
         makeMonoBuffer(duration: duration) { t, _ in
             let attack = min(1.0, t / 0.005)
@@ -375,7 +372,6 @@ final class SpatialAudioEngine: NSObject {
         }
     }
 
-    /// Crisp two-note interval (warm fifth for Person, descending octave for Drop-off, ascending fifth for Open Path).
     private func makeTwoToneBuffer(
         freq1: Double,
         freq2: Double,

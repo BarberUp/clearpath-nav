@@ -1,6 +1,6 @@
 import Foundation
 
-/// Converts spatial snapshots into short, calm, non-repetitive spoken guidance.
+/// Converts spatial snapshots into rich qualitative spoken descriptions and calm alerts.
 public enum CueFormatter {
     public static func directionPhrase(azimuthRadians: Float) -> String {
         let deg = azimuthRadians * 180.0 / .pi
@@ -25,23 +25,15 @@ public enum CueFormatter {
     }
 
     public static func describedObject(_ reading: SectorReading) -> String {
-        if reading.surfaceKind == .person || reading.hardness == .person {
-            return "person"
-        }
-        let noun = reading.surfaceKind.spokenNoun
-        switch reading.hardness {
-        case .soft:
-            return "soft \(noun)"
-        case .hard:
-            return reading.surfaceKind == .unknown ? "hard object" : noun
-        case .person:
-            return "person"
-        case .unknown:
-            return noun
-        }
+        reading.qualitativeDescription
     }
 
-    /// On-demand scene readout when the user taps the screen.
+    private static func capitalizedSentence(_ phrase: String) -> String {
+        guard let first = phrase.first else { return phrase }
+        return first.uppercased() + phrase.dropFirst()
+    }
+
+    /// On-demand qualitative scene readout when the user taps the screen.
     public static func describeScene(_ snapshot: SpatialSnapshot) -> String {
         if !snapshot.trackingGood {
             return "Tracking is warming up. Move the phone slowly."
@@ -66,8 +58,7 @@ public enum CueFormatter {
         if center.proximity == .clear {
             parts.append("Clear straight ahead for \(formattedMeters(center.distanceMeters)).")
         } else {
-            let label = describedObject(center)
-            parts.append("\(label.prefix(1).uppercased() + label.dropFirst()) ahead at \(formattedMeters(center.distanceMeters)).")
+            parts.append("\(capitalizedSentence(center.qualitativeDescription)) ahead at \(formattedMeters(center.distanceMeters)).")
         }
 
         // Explicitly announce a nearby person if not already the center object.
@@ -81,11 +72,9 @@ public enum CueFormatter {
         let left = snapshot.sectors[Sector.left.rawValue]
         let right = snapshot.sectors[Sector.right.rawValue]
         if left.proximity >= .caution && left.distanceMeters <= right.distanceMeters && left.surfaceKind != .person {
-            let label = describedObject(left)
-            parts.append("\(label.prefix(1).uppercased() + label.dropFirst()) on your left at \(formattedMeters(left.distanceMeters)).")
+            parts.append("\(capitalizedSentence(left.qualitativeDescription)) on your left at \(formattedMeters(left.distanceMeters)).")
         } else if right.proximity >= .caution && right.surfaceKind != .person {
-            let label = describedObject(right)
-            parts.append("\(label.prefix(1).uppercased() + label.dropFirst()) on your right at \(formattedMeters(right.distanceMeters)).")
+            parts.append("\(capitalizedSentence(right.qualitativeDescription)) on your right at \(formattedMeters(right.distanceMeters)).")
         }
 
         if center.proximity >= .caution,
@@ -98,7 +87,6 @@ public enum CueFormatter {
     }
 
     /// Automatic high-priority callout when voice mode is enabled.
-    /// Kept intentionally quiet for indoor spaces: only alerts on real hazards or very close stops.
     public static func automaticAlert(_ snapshot: SpatialSnapshot) -> (text: String, urgent: Bool)? {
         guard snapshot.trackingGood else { return nil }
 
@@ -108,17 +96,15 @@ public enum CueFormatter {
 
         let center = snapshot.sectors[Sector.center.rawValue]
         if center.proximity == .stop {
-            let label = describedObject(center)
-            let capLabel = label.prefix(1).uppercased() + label.dropFirst()
+            let label = capitalizedSentence(center.qualitativeDescription)
             if let openAz = snapshot.clearestHeadingAzimuthRadians,
                snapshot.clearestHeadingDistanceMeters >= 1.5,
                abs(openAz) > 10.0 * .pi / 180.0 {
-                return ("Stop. \(capLabel) ahead. Clear \(directionPhrase(azimuthRadians: openAz)).", true)
+                return ("Stop. \(label) ahead. Clear \(directionPhrase(azimuthRadians: openAz)).", true)
             }
-            return ("Stop. \(capLabel) ahead.", true)
+            return ("Stop. \(label) ahead.", true)
         }
 
-        // Calmly notify about a person directly ahead within ~1.6m.
         if center.surfaceKind == .person && center.distanceMeters <= 1.6 {
             return ("Person ahead.", false)
         }

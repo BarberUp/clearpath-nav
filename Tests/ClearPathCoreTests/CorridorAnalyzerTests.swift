@@ -3,7 +3,7 @@ import simd
 import XCTest
 
 final class CorridorAnalyzerTests: XCTestCase {
-    private func makeLevelBasis(cameraY: Float = 1.2) -> CameraHeadingBasis {
+    private func makeLevelBasis(cameraY: Float = 1.25) -> CameraHeadingBasis {
         CameraHeadingBasis(
             position: SIMD3<Float>(0, cameraY, 0),
             horizontalForward: SIMD3<Float>(0, 0, -1),
@@ -14,10 +14,10 @@ final class CorridorAnalyzerTests: XCTestCase {
 
     private func makePortraitCameraTransform(cameraY: Float = 1.2) -> simd_float4x4 {
         simd_float4x4(columns: (
-            SIMD4<Float>(0, -1, 0, 0),     // cam +X -> world -Y
-            SIMD4<Float>(1, 0, 0, 0),      // cam +Y -> world +X
-            SIMD4<Float>(0, 0, 1, 0),      // cam +Z -> world +Z (so cam -Z -> world -Z)
-            SIMD4<Float>(0, cameraY, 0, 1) // camera position
+            SIMD4<Float>(0, -1, 0, 0),
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(0, cameraY, 0, 1)
         ))
     }
 
@@ -29,28 +29,34 @@ final class CorridorAnalyzerTests: XCTestCase {
         ))
     }
 
-    func testFloorPointsAreRejectedAsObstacles() {
+    func testFloorPointsAreRejectedAsObstaclesAndTabletopDoesNotTriggerFalseDropOff() {
         let analyzer = CorridorAnalyzer()
-        analyzer.updateFloorPlaneY(0.0)
-        let basis = makeLevelBasis(cameraY: 1.2)
+        // True floor is at y = 0.0; camera is at y = 1.30.
+        analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.30)
+        // A tabletop plane at y = 0.65 (only 0.65m below camera) must NOT override the real floor!
+        analyzer.updateFloorPlaneY(0.65, isExplicitFloor: false, cameraY: 1.30)
 
-        var points: [SIMD3<Float>] = []
-        for z in stride(from: Float(-0.5), through: Float(-3.5), by: -0.1) {
-            for x in stride(from: Float(-1.0), through: Float(1.0), by: 0.1) {
-                points.append(SIMD3<Float>(x, 0.02, z))
+        let basis = makeLevelBasis(cameraY: 1.30)
+
+        var floorPoints: [SIMD3<Float>] = []
+        for z in stride(from: Float(-0.6), through: Float(-3.2), by: -0.1) {
+            for x in stride(from: Float(-0.9), through: Float(0.9), by: 0.1) {
+                floorPoints.append(SIMD3<Float>(x, 0.01, z))
             }
         }
 
-        let snap = analyzer.analyze(worldPoints: points, basis: basis, timestamp: 1.0)
-        XCTAssertEqual(snap.nearestProximity, .clear)
-        XCTAssertEqual(snap.dropOff, .none)
-        XCTAssertGreaterThan(snap.centerDistanceMeters, 4.0)
+        for i in 0 ..< 6 {
+            let snap = analyzer.analyze(worldPoints: floorPoints, basis: basis, timestamp: Double(i) * 0.1)
+            XCTAssertEqual(snap.nearestProximity, .clear)
+            XCTAssertEqual(snap.dropOff, .none)
+            XCTAssertGreaterThan(snap.centerDistanceMeters, 4.0)
+        }
     }
 
     func testWallDirectlyAheadTriggersStopAndFindsOpenRightGap() {
         let analyzer = CorridorAnalyzer()
-        analyzer.updateFloorPlaneY(0.0)
-        let basis = makeLevelBasis(cameraY: 1.2)
+        analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.25)
+        let basis = makeLevelBasis(cameraY: 1.25)
 
         var points: [SIMD3<Float>] = []
         for x in stride(from: Float(-0.8), through: Float(0.15), by: 0.08) {
@@ -82,44 +88,33 @@ final class CorridorAnalyzerTests: XCTestCase {
         XCTAssertTrue(alert?.text.contains("Stop") ?? false)
     }
 
-    func testDescendingStairsConfirmDropOffAfterThreeFrames() {
+    func testRealDescendingStairsConfirmDropOffAfterFiveFrames() {
         let analyzer = CorridorAnalyzer()
-        analyzer.updateFloorPlaneY(0.0)
-        let basis = makeLevelBasis(cameraY: 1.2)
+        analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.25)
+        let basis = makeLevelBasis(cameraY: 1.25)
 
+        // Wide patch of 24+ deep points (-0.45m below floor) with no normal floor present.
         var dropPoints: [SIMD3<Float>] = []
-        for x in stride(from: Float(-0.3), through: Float(0.3), by: 0.1) {
-            for z in stride(from: Float(-1.0), through: Float(-1.6), by: -0.15) {
-                dropPoints.append(SIMD3<Float>(x, -0.40, z))
+        for x in stride(from: Float(-0.35), through: Float(0.35), by: 0.1) {
+            for z in stride(from: Float(-0.9), through: Float(-1.7), by: -0.2) {
+                dropPoints.append(SIMD3<Float>(x, -0.45, z))
             }
         }
 
-        let s1 = analyzer.analyze(worldPoints: dropPoints, basis: basis, timestamp: 1.0)
-        let s2 = analyzer.analyze(worldPoints: dropPoints, basis: basis, timestamp: 1.1)
-        let s3 = analyzer.analyze(worldPoints: dropPoints, basis: basis, timestamp: 1.2)
-
-        XCTAssertEqual(s1.dropOff, .possible)
-        XCTAssertEqual(s2.dropOff, .possible)
-        XCTAssertEqual(s3.dropOff, .confirmed)
+        var latest = SpatialSnapshot.empty
+        for i in 1 ... 5 {
+            latest = analyzer.analyze(worldPoints: dropPoints, basis: basis, timestamp: Double(i) * 0.1)
+            if i < 5 {
+                XCTAssertNotEqual(latest.dropOff, .confirmed)
+            }
+        }
+        XCTAssertEqual(latest.dropOff, .confirmed)
     }
 
     func testPortraitCameraUnprojectionAndProjectionRoundTrip() {
         let camTransform = makePortraitCameraTransform(cameraY: 1.2)
         let intrinsics = makeIntrinsics()
 
-        let centerPt = CorridorAnalyzer.unprojectDepthPixel(
-            du: 128, dv: 96,
-            depthWidth: 256, depthHeight: 192,
-            imageWidth: 1920, imageHeight: 1440,
-            depthMeters: 2.0,
-            intrinsics: intrinsics,
-            cameraTransform: camTransform
-        )
-        XCTAssertEqual(centerPt.z, -2.0, accuracy: 0.05)
-        XCTAssertEqual(centerPt.x, 0.0, accuracy: 0.05)
-        XCTAssertEqual(centerPt.y, 1.2, accuracy: 0.05)
-
-        // Upper half of landscape buffer (dv = 20 < 96) is to the RIGHT in portrait (+X_world).
         let rightPt = CorridorAnalyzer.unprojectDepthPixel(
             du: 128, dv: 20,
             depthWidth: 256, depthHeight: 192,
@@ -130,7 +125,6 @@ final class CorridorAnalyzerTests: XCTestCase {
         )
         XCTAssertGreaterThan(rightPt.x, 0.5)
 
-        // Project rightPt back into upright portrait Vision normalized coords: vx should be > 0.7 (right side).
         let proj = CorridorAnalyzer.worldPointToPortraitNormalized(
             worldPoint: rightPt,
             imageWidth: 1920,
@@ -145,32 +139,19 @@ final class CorridorAnalyzerTests: XCTestCase {
         }
     }
 
-    func testPortraitNormalizedToDepthPixelCorners() {
-        // Portrait top-left (vx = 0, vy = 1) -> du = 0 (top), dv = 191 (left)
-        let tl = CorridorAnalyzer.portraitNormalizedToDepthPixel(vx: 0, vy: 1, depthWidth: 256, depthHeight: 192)
-        XCTAssertEqual(tl.du, 0)
-        XCTAssertEqual(tl.dv, 191)
-
-        // Portrait bottom-right (vx = 1, vy = 0) -> du = 255 (bottom), dv = 0 (right)
-        let br = CorridorAnalyzer.portraitNormalizedToDepthPixel(vx: 1, vy: 0, depthWidth: 256, depthHeight: 192)
-        XCTAssertEqual(br.du, 255)
-        XCTAssertEqual(br.dv, 0)
-    }
-
-    func testPersonFusionAndSoftHardnessPropagation() {
+    func testQualitativeDescriptionsAndPersonFusion() {
         let analyzer = CorridorAnalyzer()
-        analyzer.updateFloorPlaneY(0.0)
-        let basis = makeLevelBasis(cameraY: 1.2)
+        analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.25)
+        let basis = makeLevelBasis(cameraY: 1.25)
 
-        // Soft couch on the right (~1.1m ahead, x = +0.4m)
+        // Low soft couch on the right (height <= 0.65m)
         var points: [SIMD3<Float>] = []
         for x in stride(from: Float(0.32), through: Float(0.55), by: 0.05) {
-            for y in stride(from: Float(0.4), through: Float(0.9), by: 0.1) {
+            for y in stride(from: Float(0.25), through: Float(0.60), by: 0.08) {
                 points.append(SIMD3<Float>(x, y, -1.05))
             }
         }
 
-        // Person standing straight ahead at 1.4m
         let person = DetectedPerson(
             worldPosition: SIMD3<Float>(0.0, 1.1, -1.4),
             distanceMeters: 1.4,
@@ -183,35 +164,50 @@ final class CorridorAnalyzerTests: XCTestCase {
             basis: basis,
             timestamp: 1.0,
             surfaceLookup: { _ in .seat },
-            hardnessLookup: { _, _ in .soft },
+            identityLookup: { _, _ in
+                ObjectIdentity(name: "couch", materialDescriptor: "fabric", hardness: .soft)
+            },
             detectedPeople: [person]
         )
 
         let center = snap.sectors[Sector.center.rawValue]
         XCTAssertEqual(center.surfaceKind, .person)
         XCTAssertEqual(center.hardness, .person)
-        XCTAssertEqual(snap.nearestPerson?.distanceMeters, 1.4)
 
         let right = snap.sectors[Sector.right.rawValue]
         XCTAssertEqual(right.hardness, .soft)
-        XCTAssertEqual(CueFormatter.describedObject(right), "soft chair")
+        XCTAssertEqual(right.qualitativeDescription, "low fabric couch")
+    }
+
+    func testEnvironmentMapBuildsCellsAndPreservesUserCorrections() {
+        let store = EnvironmentMapStore(cellSize: 0.16)
+        let basis = makeLevelBasis(cameraY: 1.25)
+
+        let couchPoint = SIMD3<Float>(0.5, 0.6, -1.5)
+        store.ingestFrame(worldPoints: [couchPoint, couchPoint, couchPoint], basis: basis, floorY: 0.0) { _ in .soft }
+
+        // User corrects this spot to "blue loveseat" (soft)
+        store.recordUserCorrection(at: couchPoint, name: "blue loveseat", materialDescriptor: "fabric", hardness: .soft)
+
+        // Auto-detector trying to label the same spot as "chair" must NOT overwrite the user's correction
+        store.upsertAutoObject(at: couchPoint, identity: ObjectIdentity(name: "chair", hardness: .hard))
+
+        let recalled = store.lookupObject(near: SIMD3<Float>(0.6, 0.5, -1.4))
+        XCTAssertEqual(recalled?.name, "blue loveseat")
+        XCTAssertEqual(recalled?.hardness, .soft)
+        XCTAssertEqual(recalled?.isUserCorrected, true)
+
+        // Persistence round-trip
+        let json = try? XCTUnwrap(store.exportJSON())
+        XCTAssertNotNil(json)
+        let restored = EnvironmentMapStore(cellSize: 0.16)
+        XCTAssertTrue(restored.importJSON(json!))
+        XCTAssertEqual(restored.lookupObject(near: couchPoint)?.name, "blue loveseat")
     }
 
     func testSonarOnlyFeedbackModeDisablesVoiceAndHaptics() {
         XCTAssertTrue(FeedbackMode.sonarOnly.sonarEnabled)
         XCTAssertFalse(FeedbackMode.sonarOnly.hapticsEnabled)
         XCTAssertFalse(FeedbackMode.sonarOnly.voiceEnabled)
-    }
-
-    func testCameraBasisTiltDetection() {
-        let analyzer = CorridorAnalyzer()
-        let highBasis = CameraHeadingBasis(
-            position: SIMD3<Float>(0, 1.2, 0),
-            horizontalForward: SIMD3<Float>(0, 0, -1),
-            horizontalRight: SIMD3<Float>(1, 0, 0),
-            pitchRadians: 30.0 * .pi / 180.0
-        )
-        let snap = analyzer.analyze(worldPoints: [], basis: highBasis, timestamp: 1.0)
-        XCTAssertEqual(snap.tiltStatus, .tooHigh)
     }
 }

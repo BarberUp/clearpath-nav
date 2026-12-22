@@ -1,6 +1,7 @@
 import ARKit
 import ClearPathCore
 import Combine
+import CoreImage
 import Foundation
 import UIKit
 import Vision
@@ -18,7 +19,8 @@ struct PendingObjectCorrection: Identifiable {
 }
 
 /// Background ARSessionDelegate that runs strictly on a dedicated serial queue.
-/// Fuses LiDAR depth, ARKit mesh labels, Apple Vision recognition, and the live 2D EnvironmentMapStore.
+/// Fuses LiDAR depth, ARKit mesh labels, Apple Vision recognition, live 2D EnvironmentMapStore,
+/// and zero-retention portrait JPEG capture for on-demand Gemini Vision calls.
 private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     let queue = DispatchQueue(label: "com.clearpath.lidar.processing", qos: .userInteractive)
 
@@ -26,11 +28,18 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     private let meshTracker = MeshClassifierTracker()
     private let visionRecognizer = VisionObjectRecognizer()
     private let mapStore = EnvironmentMapStore()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var lastFrameTimestamp: TimeInterval = 0
     private var lastMapPublishTimestamp: TimeInterval = 0
     private var latestCameraY: Float = 1.18
     private var latestBasis: CameraHeadingBasis?
+
+    private struct PendingCapture {
+        let maxDimension: CGFloat
+        let completion: (Data?) -> Void
+    }
+    private var pendingCapture: PendingCapture?
 
     var onSnapshot: ((SpatialSnapshot) -> Void)?
     var onMapSnapshot: ((MapRenderSnapshot) -> Void)?
@@ -61,6 +70,29 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             return basis.position + basis.horizontalForward * distance - SIMD3<Float>(0, 0.15, 0)
         }
         return SIMD3<Float>(0, 1.0, -distance)
+    }
+
+    /// Captures the next incoming ARFrame as an upright portrait JPEG without retaining the ARFrame.
+    func captureNextPortraitJPEG(maxDimension: CGFloat, completion: @escaping (Data?) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion(nil)
+                return
+            }
+            if let existing = self.pendingCapture {
+                existing.completion(nil)
+            }
+            self.pendingCapture = PendingCapture(maxDimension: maxDimension, completion: completion)
+        }
+    }
+
+    func applyGeminiLabel(at worldPoint: SIMD3<Float>, floorLevel: Int, label: String, hardness: SurfaceHardness) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let identity = ObjectIdentity(name: label, materialDescriptor: nil, hardness: hardness, isUserCorrected: false)
+            self.mapStore.upsertAutoObject(at: worldPoint, floorLevel: floorLevel, identity: identity)
+            self.onMapSnapshot?(self.mapStore.renderSnapshot())
+        }
     }
 
     func commitUserCorrection(
@@ -118,6 +150,13 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        // Fulfill any pending Gemini snapshot request immediately (even before throttling).
+        if let capture = pendingCapture {
+            pendingCapture = nil
+            let jpeg = renderPortraitJPEG(from: frame.capturedImage, maxDimension: capture.maxDimension)
+            capture.completion(jpeg)
+        }
+
         let timestamp = frame.timestamp
         guard timestamp - lastFrameTimestamp >= 0.060 else { return }
         lastFrameTimestamp = timestamp
@@ -135,7 +174,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             trackingGood = false
         }
 
-        // 1. Vision person detection (~5.5 Hz) fused with LiDAR torso depth.
         let detectedPeople = visionRecognizer.detectPeopleIfNeeded(
             capturedImage: frame.capturedImage,
             depthData: depthData,
@@ -145,7 +183,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             timestamp: timestamp
         )
 
-        // 2. Unproject subsampled LiDAR depth pixels into gravity-aligned 3D space.
         let points = extractWorldPoints(
             depthData: depthData,
             capturedImage: frame.capturedImage,
@@ -153,7 +190,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             cameraTransform: frame.camera.transform
         )
 
-        // 3. Analyze corridor with priority: User Spatial Corrections > Vision Learned/Labels > ARKit Mesh.
         let snapshot = analyzer.analyze(
             worldPoints: points,
             basis: basis,
@@ -174,7 +210,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             trackingGood: trackingGood
         )
 
-        // 4. Periodically classify nearest obstacle & capture center visual fingerprint for user learning.
         visionRecognizer.classifyAndLearnIfNeeded(
             snapshot: snapshot,
             capturedImage: frame.capturedImage,
@@ -186,7 +221,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             }
         )
 
-        // 5. Continuously build the self-healing 2D occupancy floorplan (ray-carving + strict person exclusion).
         if trackingGood {
             let floorY = snapshot.estimatedFloorY ?? (basis.position.y - analyzer.config.defaultCameraHeightMeters)
             mapStore.ingestFrame(
@@ -202,7 +236,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
                 }
             )
 
-            // Publish map snapshots to UI at ~10 Hz so heading-up rotation feels smooth and instantaneous.
             if timestamp - lastMapPublishTimestamp >= 0.10 {
                 lastMapPublishTimestamp = timestamp
                 onMapSnapshot?(mapStore.renderSnapshot())
@@ -218,6 +251,18 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
 
     func sessionInterruptionEnded(_ session: ARSession) {
         onInterruptionChanged?(false)
+    }
+
+    private func renderPortraitJPEG(from pixelBuffer: CVPixelBuffer, maxDimension: CGFloat) -> Data? {
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+        let extent = oriented.extent
+        let longest = max(extent.width, extent.height)
+        let scale = longest > maxDimension ? (maxDimension / longest) : 1.0
+        let scaled = scale < 1.0
+            ? oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            : oriented
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.72)
     }
 
     private func handleAnchors(_ anchors: [ARAnchor]) {
@@ -305,7 +350,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 }
 
-/// Orchestrates ARKit LiDAR capture, live 2D mapping, Vision recognition, user object teaching, and stereo audio.
+/// Orchestrates ARKit LiDAR capture, live 2D mapping, Gemini Vision descriptions, user teaching, and stereo audio.
 @MainActor
 final class NavigationCoordinator: ObservableObject {
     @Published private(set) var snapshot: SpatialSnapshot = .empty
@@ -315,10 +360,12 @@ final class NavigationCoordinator: ObservableObject {
     @Published var feedbackMode: FeedbackMode = .sonarOnly
     @Published var isHeadingUpMap: Bool = true
     @Published var pendingCorrection: PendingObjectCorrection?
+    @Published private(set) var isQueryingGemini: Bool = false
+    @Published private(set) var geminiConfigured: Bool = false
     @Published private(set) var isHeadphonesConnected: Bool = false
     @Published private(set) var hardwareSupported: Bool = true
     @Published private(set) var statusBanner: String = "Initializing LiDAR..."
-    @Published private(set) var lastSpokenCue: String = "Sonar Only · Swipe down from top to label an object."
+    @Published private(set) var lastSpokenCue: String = "Tap: Gemini object · Hold: Detailed movement scene."
 
     private let session = ARSession()
     private let processor = LiDARSessionProcessor()
@@ -326,6 +373,10 @@ final class NavigationCoordinator: ObservableObject {
     private let audioEngine = SpatialAudioEngine()
     private let hapticEngine = HapticFeedbackEngine()
     private let voiceGuide = VoiceGuide()
+    let geminiClient = GeminiVisionClient()
+
+    private var isVoiceSpeaking = false
+    private var geminiTask: Task<Void, Never>?
 
     private var mapJSONURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -341,6 +392,7 @@ final class NavigationCoordinator: ObservableObject {
         let hasSmoothed = ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
         let hasDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
         self.hardwareSupported = hasSmoothed || hasDepth
+        self.geminiConfigured = geminiClient.hasAPIKey
 
         session.delegate = processor
         session.delegateQueue = processor.queue
@@ -374,7 +426,18 @@ final class NavigationCoordinator: ObservableObject {
         voiceGuide.onSpoken = { [weak self] text in
             self?.lastSpokenCue = text
         }
+        voiceGuide.onSpeakingStateChanged = { [weak self] speaking in
+            guard let self else { return }
+            self.isVoiceSpeaking = speaking
+            if speaking {
+                self.audioEngine.silenceContinuousTones()
+            }
+        }
         isHeadphonesConnected = audioEngine.isHeadphonesConnected
+    }
+
+    func refreshGeminiStatus() {
+        geminiConfigured = geminiClient.hasAPIKey
     }
 
     func start(initialWorldMap: ARWorldMap? = nil) {
@@ -414,6 +477,7 @@ final class NavigationCoordinator: ObservableObject {
     }
 
     func stop() {
+        geminiTask?.cancel()
         session.pause()
         audioEngine.stop()
         hapticEngine.stop()
@@ -434,6 +498,8 @@ final class NavigationCoordinator: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = true
         } else {
             isPaused = true
+            geminiTask?.cancel()
+            isQueryingGemini = false
             audioEngine.stop()
             voiceGuide.stopSpeaking()
             hapticEngine.playPauseToggle(paused: true)
@@ -443,12 +509,110 @@ final class NavigationCoordinator: ObservableObject {
         }
     }
 
-    func describeSceneOnDemand() {
+    /// Single Tap: Gemini-powered description of the central object (falls back to on-device if offline or no key).
+    func describeCentralObjectWithGemini() {
         hapticEngine.playGestureConfirm()
-        let summary = CueFormatter.describeScene(snapshot)
-        voiceGuide.speakImmediately(summary)
-        if feedbackMode.sonarEnabled, let openAz = snapshot.clearestHeadingAzimuthRadians {
-            audioEngine.playOpenPathBeacon(azimuthRadians: openAz)
+        let currentSnap = snapshot
+
+        guard geminiClient.hasAPIKey else {
+            let fallback = CueFormatter.describeScene(currentSnap)
+            voiceGuide.speakImmediately("Add a Gemini key in sparkle settings for AI descriptions. \(fallback)")
+            if feedbackMode.sonarEnabled, let openAz = currentSnap.clearestHeadingAzimuthRadians {
+                audioEngine.playOpenPathBeacon(azimuthRadians: openAz)
+            }
+            return
+        }
+
+        geminiTask?.cancel()
+        isQueryingGemini = true
+        lastSpokenCue = "Asking Gemini about center object..."
+
+        geminiTask = Task { [weak self] in
+            guard let self else { return }
+            let jpeg = await self.capturePortraitJPEG(maxDimension: 768)
+            guard !Task.isCancelled else { return }
+
+            guard let jpeg else {
+                self.isQueryingGemini = false
+                self.voiceGuide.speakImmediately(CueFormatter.describeScene(currentSnap))
+                return
+            }
+
+            do {
+                let result = try await self.geminiClient.describeCentralObject(jpegData: jpeg, snapshot: currentSnap)
+                guard !Task.isCancelled else { return }
+                self.isQueryingGemini = false
+                self.voiceGuide.speakImmediately(result.spokenDescription)
+
+                // Automatically enrich the live 2D map & hard/soft stereo tone with Gemini's identification!
+                let center = currentSnap.sectors[Sector.center.rawValue]
+                if let label = result.shortLabel,
+                   let worldPt = center.representativeWorldPoint,
+                   center.distanceMeters <= 3.6 {
+                    let hardness = result.hardness ?? VisionObjectRecognizer.inferHardness(fromUserText: label)
+                    self.processor.applyGeminiLabel(
+                        at: worldPt,
+                        floorLevel: currentSnap.floorLevel,
+                        label: label,
+                        hardness: hardness
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isQueryingGemini = false
+                let fallback = CueFormatter.describeScene(currentSnap)
+                self.lastSpokenCue = "Gemini unavailable (\(error.localizedDescription)). \(fallback)"
+                self.voiceGuide.speakImmediately(fallback)
+            }
+        }
+    }
+
+    /// Long Press: Gemini-powered detailed movement-focused scene description (hallways, doors, obstacles, smaller objects).
+    func describeDetailedSceneWithGemini() {
+        hapticEngine.playPauseToggle(paused: false)
+        let currentSnap = snapshot
+
+        guard geminiClient.hasAPIKey else {
+            let fallback = CueFormatter.describeScene(currentSnap)
+            voiceGuide.speakImmediately("Add a Gemini key in sparkle settings for detailed scene guidance. \(fallback)")
+            return
+        }
+
+        geminiTask?.cancel()
+        isQueryingGemini = true
+        lastSpokenCue = "Asking Gemini for detailed movement layout..."
+
+        geminiTask = Task { [weak self] in
+            guard let self else { return }
+            let jpeg = await self.capturePortraitJPEG(maxDimension: 1024)
+            guard !Task.isCancelled else { return }
+
+            guard let jpeg else {
+                self.isQueryingGemini = false
+                self.voiceGuide.speakImmediately(CueFormatter.describeScene(currentSnap))
+                return
+            }
+
+            do {
+                let description = try await self.geminiClient.describeSceneForMovement(jpegData: jpeg, snapshot: currentSnap)
+                guard !Task.isCancelled else { return }
+                self.isQueryingGemini = false
+                self.voiceGuide.speakImmediately(description, rate: 0.52)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isQueryingGemini = false
+                let fallback = CueFormatter.describeScene(currentSnap)
+                self.lastSpokenCue = "Gemini unavailable (\(error.localizedDescription)). \(fallback)"
+                self.voiceGuide.speakImmediately(fallback)
+            }
+        }
+    }
+
+    private func capturePortraitJPEG(maxDimension: CGFloat) async -> Data? {
+        await withCheckedContinuation { continuation in
+            processor.captureNextPortraitJPEG(maxDimension: maxDimension) { data in
+                continuation.resume(returning: data)
+            }
         }
     }
 
@@ -510,7 +674,6 @@ final class NavigationCoordinator: ObservableObject {
         }
     }
 
-    /// Snapshots the object currently straight ahead so the user can correct/teach it via text.
     func beginObjectCorrection() {
         hapticEngine.playGestureConfirm()
         audioEngine.silenceContinuousTones()
@@ -571,6 +734,8 @@ final class NavigationCoordinator: ObservableObject {
 
         if !newSnapshot.trackingGood {
             statusBanner = "Warming up tracking — move phone gently."
+        } else if isQueryingGemini {
+            statusBanner = "Asking Gemini Vision..."
         } else if newSnapshot.stairsState == .stairsDownAhead {
             statusBanner = "STAIRS DOWN AHEAD"
         } else if newSnapshot.stairsState == .stairsUpAhead {
@@ -583,10 +748,13 @@ final class NavigationCoordinator: ObservableObject {
             statusBanner = "Aim slightly higher"
         } else {
             let routeText = isHeadphonesConnected ? "3D Headphones" : "Stereo Speaker"
-            statusBanner = "\(feedbackMode.displayName) · \(routeText)"
+            let aiBadge = geminiConfigured ? " · Gemini" : ""
+            statusBanner = "\(feedbackMode.displayName) · \(routeText)\(aiBadge)"
         }
 
-        audioEngine.process(snapshot: newSnapshot, enabled: feedbackMode.sonarEnabled)
+        // Duck continuous sonar cleanly while Gemini / VoiceGuide is speaking so voice is crystal clear.
+        let sonarActive = feedbackMode.sonarEnabled && !isVoiceSpeaking
+        audioEngine.process(snapshot: newSnapshot, enabled: sonarActive)
         hapticEngine.process(snapshot: newSnapshot, enabled: feedbackMode.hapticsEnabled)
         voiceGuide.process(snapshot: newSnapshot, enabled: feedbackMode.voiceEnabled)
     }

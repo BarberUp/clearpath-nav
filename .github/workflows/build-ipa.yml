@@ -4,11 +4,22 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner pool (switch if one pool is queued)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
+          - macos-15
+          - macos-14
 
 jobs:
   test-and-build-ipa:
     name: Test Core & Build Unsigned iOS IPA
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository

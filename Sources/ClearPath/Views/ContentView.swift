@@ -5,12 +5,12 @@ struct ContentView: View {
     @StateObject private var coordinator = NavigationCoordinator()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showGuideSheet = false
+    @State private var showGeminiSettings = false
     @State private var mapScale: CGFloat = 58.0
     @State private var lastMagnification: CGFloat = 1.0
 
     var body: some View {
         ZStack {
-            // Full-screen live 2D environment map
             baseBackground
                 .ignoresSafeArea()
 
@@ -22,7 +22,12 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            // Full-screen eyes-closed gesture layer over the map
+            // Full-screen eyes-closed gesture layer over the map:
+            // - Single Tap: Gemini central object description
+            // - Long Press: Gemini detailed movement-focused scene description
+            // - Double Tap: Pause / Resume
+            // - Swipe Down: Teach / correct object ahead
+            // - Swipe Left/Right: Cycle feedback mode
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(
@@ -42,33 +47,30 @@ struct ContentView: View {
                             let dx = value.translation.width
                             let dy = value.translation.height
                             if dy > 55 && abs(dy) > abs(dx) {
-                                // Swipe down -> label / correct object straight ahead!
                                 coordinator.beginObjectCorrection()
                             } else if abs(dx) > abs(dy) {
-                                // Swipe left / right -> cycle feedback mode
                                 coordinator.cycleFeedbackMode(forward: dx < 0)
                             }
                         }
                 )
-                .onLongPressGesture(minimumDuration: 0.75) {
-                    coordinator.recalibrateFloor()
+                .onLongPressGesture(minimumDuration: 0.65) {
+                    coordinator.describeDetailedSceneWithGemini()
                 }
                 .onTapGesture(count: 2) {
                     coordinator.togglePause()
                 }
                 .onTapGesture(count: 1) {
-                    coordinator.describeSceneOnDemand()
+                    coordinator.describeCentralObjectWithGemini()
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Live Environment Map and Navigation Pad")
+                .accessibilityLabel("Live Environment Map and Gemini Navigation Pad")
                 .accessibilityValue(CueFormatter.describeScene(coordinator.snapshot))
-                .accessibilityHint("Tap to describe ahead. Double tap to pause. Swipe down to label an object. Swipe left or right to change mode.")
+                .accessibilityHint("Tap for Gemini central object description. Long press for detailed movement scene description. Double tap to pause. Swipe down to label an object. Swipe left or right to change mode.")
 
             // Floating HUD overlays
             VStack(spacing: 10) {
                 topSwipeDownHandle
 
-                // Top row: compact object/distance readout (left) + Corner Radar PiP (right)
                 HStack(alignment: .top, spacing: 10) {
                     topLeftHUD
                     Spacer(minLength: 6)
@@ -77,7 +79,6 @@ struct ContentView: View {
 
                 Spacer()
 
-                // Compact cue banner & bottom controls
                 VStack(spacing: 8) {
                     lastCueBanner
                     bottomControls
@@ -113,6 +114,11 @@ struct ContentView: View {
                     hardness: hardness
                 )
             }
+        }
+        .sheet(isPresented: $showGeminiSettings, onDismiss: {
+            coordinator.refreshGeminiStatus()
+        }) {
+            GeminiSettingsSheet(client: coordinator.geminiClient)
         }
         .sheet(isPresented: $showGuideSheet) {
             EyesClosedGuideSheet(
@@ -265,12 +271,18 @@ struct ContentView: View {
 
     private var lastCueBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: coordinator.isHeadphonesConnected ? "airpodspro" : "speaker.wave.2.fill")
-                .foregroundStyle(.cyan)
+            if coordinator.isQueryingGemini {
+                ProgressView()
+                    .tint(.cyan)
+                    .scaleEffect(0.8)
+            } else {
+                Image(systemName: coordinator.isHeadphonesConnected ? "airpodspro" : "speaker.wave.2.fill")
+                    .foregroundStyle(.cyan)
+            }
             Text(coordinator.lastSpokenCue)
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(2)
+                .lineLimit(3)
             Spacer()
             Button {
                 showGuideSheet = true
@@ -300,6 +312,18 @@ struct ContentView: View {
                     .foregroundStyle(.white)
             }
 
+            Button {
+                showGeminiSettings = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(coordinator.geminiConfigured ? .cyan : .yellow)
+            }
+            .accessibilityLabel(coordinator.geminiConfigured ? "Gemini AI Settings (Connected)" : "Set up Gemini API Key")
+
             Menu {
                 Button {
                     coordinator.isHeadingUpMap.toggle()
@@ -308,6 +332,11 @@ struct ContentView: View {
                         coordinator.isHeadingUpMap ? "Switch to North-Up Map" : "Switch to Heading-Up Map",
                         systemImage: "safari"
                     )
+                }
+                Button {
+                    coordinator.recalibrateFloor()
+                } label: {
+                    Label("Recalibrate Floor Height", systemImage: "level")
                 }
                 Button {
                     coordinator.saveEnvironmentMap()
@@ -327,12 +356,12 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "map.fill")
                     .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 13)
                     .padding(.vertical, 12)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.mint)
             }
-            .accessibilityLabel("Map options")
+            .accessibilityLabel("Map and floor options")
 
             Button {
                 coordinator.togglePause()
@@ -364,6 +393,134 @@ struct ContentView: View {
         case .notice: return .yellow
         case .caution: return .orange
         case .stop: return .red
+        }
+    }
+}
+
+private struct GeminiSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let client: GeminiVisionClient
+
+    @State private var apiKeyText: String
+    @State private var modelText: String
+    @State private var testStatus: String = ""
+    @State private var isTesting: Bool = false
+
+    private let modelPresets = [
+        "gemini-2.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-2.0-flash"
+    ]
+
+    init(client: GeminiVisionClient) {
+        self.client = client
+        _apiKeyText = State(initialValue: client.apiKey)
+        _modelText = State(initialValue: client.selectedModel)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Google Gemini API Key") {
+                    SecureField("Paste AIza... key from aistudio.google.com", text: $apiKeyText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Text("Stored securely in your iPhone's Keychain (persists across Sideloadly updates). Get a key at aistudio.google.com/apikey.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Vision Model (Auto-Falls Back If Needed)") {
+                    TextField("Model ID", text: $modelText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(modelPresets, id: \.self) { preset in
+                                Button {
+                                    modelText = preset
+                                } label: {
+                                    Text(preset)
+                                        .font(.caption2.monospaced())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(modelText == preset ? Color.cyan : Color.white.opacity(0.12), in: Capsule())
+                                        .foregroundStyle(modelText == preset ? .black : .white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Verify Connection") {
+                    Button {
+                        saveFields()
+                        runTest()
+                    } label: {
+                        HStack {
+                            if isTesting {
+                                ProgressView()
+                                    .padding(.trailing, 4)
+                            }
+                            Text(isTesting ? "Testing Gemini..." : "Test Connection & Auto-Select Model")
+                        }
+                    }
+                    .disabled(apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+
+                    if !testStatus.isEmpty {
+                        Text(testStatus)
+                            .font(.footnote)
+                            .foregroundStyle(testStatus.hasPrefix("Connected") ? .green : .orange)
+                    }
+                }
+
+                Section("How Gemini Gestures Work") {
+                    LabeledContent("Single Tap", value: "Central object + updates map")
+                    LabeledContent("Long Press", value: "Detailed movement scene")
+                }
+            }
+            .navigationTitle("Gemini Vision")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        saveFields()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func saveFields() {
+        client.apiKey = apiKeyText
+        client.selectedModel = modelText
+    }
+
+    private func runTest() {
+        isTesting = true
+        testStatus = ""
+        Task {
+            do {
+                let result = try await client.testConnection()
+                await MainActor.run {
+                    modelText = client.selectedModel
+                    testStatus = result
+                    isTesting = false
+                }
+            } catch {
+                await MainActor.run {
+                    testStatus = error.localizedDescription
+                    isTesting = false
+                }
+            }
         }
     }
 }
@@ -488,19 +645,19 @@ private struct EyesClosedGuideSheet: View {
                     Button {
                         onPreviewTone(.hard, -0.55)
                     } label: {
-                        Label("Hard Object (Left Ear) — Crisp knock", systemImage: "square.fill")
+                        Label("Hard Object (Left Ear) — Resonant sweep", systemImage: "square.fill")
                             .foregroundStyle(.orange)
                     }
                     Button {
                         onPreviewTone(.soft, 0.55)
                     } label: {
-                        Label("Soft Object (Right Ear) — Warm low hum", systemImage: "cloud.fill")
+                        Label("Soft Object (Right Ear) — Warm low sine", systemImage: "cloud.fill")
                             .foregroundStyle(.purple)
                     }
                     Button {
                         onPreviewTone(.person, 0.0)
                     } label: {
-                        Label("Person (Center) — Two-note musical chime", systemImage: "figure.stand")
+                        Label("Person (Center) — Warm shimmering fifth", systemImage: "figure.stand")
                             .foregroundStyle(.cyan)
                     }
                 }
@@ -511,12 +668,12 @@ private struct EyesClosedGuideSheet: View {
                 }
 
                 Section("Gestures") {
-                    LabeledContent("Swipe Down", value: "Label / correct object ahead")
-                    LabeledContent("Single Tap", value: "Qualitative voice readout + open path")
+                    LabeledContent("Single Tap", value: "Gemini central object + map update")
+                    LabeledContent("Long Press", value: "Gemini detailed movement briefing")
                     LabeledContent("Double Tap", value: "Pause / Resume")
+                    LabeledContent("Swipe Down", value: "Label / correct object ahead")
                     LabeledContent("Swipe Left / Right", value: "Switch feedback mode")
                     LabeledContent("Pinch", value: "Zoom live 2D house map")
-                    LabeledContent("Long Press", value: "Recalibrate floor height")
                 }
             }
             .navigationTitle("ClearPath Guide")

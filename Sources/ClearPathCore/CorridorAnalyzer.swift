@@ -1,44 +1,57 @@
 import Foundation
 import simd
 
-/// Gravity-aligned 3D corridor, drop-off, step-up, person, qualitative shape, and open-path analyzer.
+/// Gravity-aligned 3D corridor, staircase/altitude, drop-off, person, qualitative shape, and open-path analyzer.
 public final class CorridorAnalyzer {
     public let config: CorridorConfig
 
     private var anchoredFloorY: Float?
     private var hasExplicitFloorAnchor: Bool = false
     private var estimatedFloorY: Float?
+    private var startingCameraY: Float?
+    private var currentCameraHeightOffset: Float = 1.18
+
     private var consecutiveDropOffFrames: Int = 0
     private var consecutiveStepUpFrames: Int = 0
+    private var consecutiveStairsUpFrames: Int = 0
+    private var consecutiveStairsDownFrames: Int = 0
 
-    public static let polarBinCount = 19 // -45° .. +45° in 5° steps
+    public static let polarBinCount = 19
 
     public init(config: CorridorConfig = CorridorConfig()) {
         self.config = config
+        self.currentCameraHeightOffset = config.defaultCameraHeightMeters
     }
 
     public func resetFloorCalibration() {
         anchoredFloorY = nil
         hasExplicitFloorAnchor = false
         estimatedFloorY = nil
+        startingCameraY = nil
+        currentCameraHeightOffset = config.defaultCameraHeightMeters
         consecutiveDropOffFrames = 0
         consecutiveStepUpFrames = 0
+        consecutiveStairsUpFrames = 0
+        consecutiveStairsDownFrames = 0
     }
 
     /// Incorporates a detected horizontal floor plane from ARKit (`ARPlaneAnchor`).
-    /// Prefers explicit `.floor` planes and always guards against higher tabletop/seat planes overriding the floor.
+    /// Guards against tabletop/couch planes overriding the true floor, while allowing floor level changes on stairs.
     public func updateFloorPlaneY(_ planeY: Float, isExplicitFloor: Bool = true, cameraY: Float? = nil) {
         if let camY = cameraY {
             let dropFromCamera = camY - planeY
-            // Ignore planes less than 0.85m below camera (almost always tabletops, counters, or couch seats)
-            // and ignore absurdly deep planes (> 2.2m below handheld camera).
-            guard dropFromCamera >= 0.85, dropFromCamera <= 2.20 else { return }
+            guard dropFromCamera >= 0.85, dropFromCamera <= 2.15 else { return }
+            if isExplicitFloor {
+                currentCameraHeightOffset = currentCameraHeightOffset * 0.75 + dropFromCamera * 0.25
+            }
         }
 
         if isExplicitFloor {
             if let existing = anchoredFloorY, hasExplicitFloorAnchor {
-                // Prefer the lower floor plane unless the user clearly walked upstairs (handled by cameraY check).
-                if planeY <= existing + 0.12 {
+                if let camY = cameraY, abs((camY - currentCameraHeightOffset) - planeY) < abs((camY - currentCameraHeightOffset) - existing) {
+                    // Closer to the user's current altitude (e.g. arrived on a new floor after stairs).
+                    anchoredFloorY = planeY
+                } else if planeY <= existing + 0.12 {
                     anchoredFloorY = min(existing, planeY) * 0.7 + planeY * 0.3
                 }
             } else {
@@ -47,7 +60,6 @@ public final class CorridorAnalyzer {
             }
             estimatedFloorY = anchoredFloorY
         } else if !hasExplicitFloorAnchor {
-            // Unclassified horizontal plane: only adopt it if it is LOWER than our current estimate.
             if let existing = anchoredFloorY {
                 if planeY < existing {
                     anchoredFloorY = planeY
@@ -60,7 +72,6 @@ public final class CorridorAnalyzer {
         }
     }
 
-    /// Builds a gravity-aligned horizontal walking basis from an ARKit camera transform.
     public static func cameraBasis(from cameraTransform: simd_float4x4) -> CameraHeadingBasis? {
         let pos = SIMD3<Float>(
             cameraTransform.columns.3.x,
@@ -101,7 +112,6 @@ public final class CorridorAnalyzer {
         )
     }
 
-    /// Unprojects a depth pixel `(du, dv)` from ARKit's landscape-right depth buffer into world space.
     @inline(__always)
     public static func unprojectDepthPixel(
         du: Int,
@@ -132,8 +142,6 @@ public final class CorridorAnalyzer {
         return SIMD3<Float>(world4.x, world4.y, world4.z)
     }
 
-    /// Maps upright portrait Vision normalized coordinates `(vx, vy)` (origin bottom-left)
-    /// into raw landscape-right depth buffer pixel coordinates `(du, dv)`.
     @inline(__always)
     public static func portraitNormalizedToDepthPixel(
         vx: Float,
@@ -148,7 +156,6 @@ public final class CorridorAnalyzer {
         return (max(0, min(depthWidth - 1, du)), max(0, min(depthHeight - 1, dv)))
     }
 
-    /// Projects a 3D world point onto upright portrait Vision normalized coordinates `(vx, vy)` (origin bottom-left).
     public static func worldPointToPortraitNormalized(
         worldPoint: SIMD3<Float>,
         imageWidth: Int,
@@ -173,12 +180,9 @@ public final class CorridorAnalyzer {
         let nv = v / Float(imageHeight)
         guard nu >= 0.0, nu <= 1.0, nv >= 0.0, nv <= 1.0 else { return nil }
 
-        let vx = 1.0 - nv
-        let vy = 1.0 - nu
-        return (vx: vx, vy: vy)
+        return (vx: 1.0 - nv, vy: 1.0 - nu)
     }
 
-    /// Analyzes gravity-aligned 3D points, Vision/user-corrected identities, and detected people.
     public func analyze(
         worldPoints: [SIMD3<Float>],
         basis: CameraHeadingBasis,
@@ -188,6 +192,12 @@ public final class CorridorAnalyzer {
         detectedPeople: [DetectedPerson] = [],
         trackingGood: Bool = true
     ) -> SpatialSnapshot {
+        if startingCameraY == nil && trackingGood {
+            startingCameraY = basis.position.y
+        }
+        let relativeAlt = (startingCameraY != nil) ? (basis.position.y - startingCameraY!) : 0.0
+        let floorLevel = Int((relativeAlt / 2.4).rounded())
+
         let pitchDeg = basis.pitchDegrees
         let tiltStatus: TiltStatus
         if pitchDeg < config.minPitchDegrees {
@@ -199,7 +209,6 @@ public final class CorridorAnalyzer {
         }
 
         let floorY = resolveFloorY(worldPoints: worldPoints, basis: basis)
-        // Only trust drop-off detection once we have a genuine calibrated floor height.
         let hasConfidentFloor = (anchoredFloorY != nil) || (estimatedFloorY != nil)
 
         struct SectorSample {
@@ -212,6 +221,10 @@ public final class CorridorAnalyzer {
 
         var sectorSamples: [[SectorSample]] = Array(repeating: [], count: Sector.allCases.count)
         var polarBinDistances: [[Float]] = Array(repeating: [], count: Self.polarBinCount)
+
+        // 4 forward depth slices across center corridor (|right| <= 0.42m) for staircase slope analysis:
+        // slice 0: 0.55..1.00m, slice 1: 1.00..1.45m, slice 2: 1.45..1.90m, slice 3: 1.90..2.35m
+        var stairSliceHeights: [[Float]] = Array(repeating: [], count: 4)
 
         var dropOffDeepCount = 0
         var visibleNormalFloorCount = 0
@@ -240,7 +253,13 @@ public final class CorridorAnalyzer {
 
             let heightAboveFloor = point.y - floorY
 
-            // 1. Strict drop-off vs. normal floor check directly in front of the user.
+            // Collect lowest surface heights in the 4 center depth bands for staircase detection.
+            if abs(right) <= 0.42 && forward >= 0.55 && forward < 2.35 && heightAboveFloor >= -1.6 && heightAboveFloor <= 1.65 {
+                let sliceIdx = min(3, max(0, Int((forward - 0.55) / 0.45)))
+                stairSliceHeights[sliceIdx].append(heightAboveFloor)
+            }
+
+            // Strict drop-off vs. normal floor check directly in front of user.
             if hasConfidentFloor,
                tiltStatus != .tooHigh,
                abs(right) <= config.dropOffCorridorHalfWidth,
@@ -253,7 +272,7 @@ public final class CorridorAnalyzer {
                 }
             }
 
-            // 2. Low step-up / bottom stair / curb check.
+            // Low step-up / bottom stair / curb check.
             if abs(right) <= config.dropOffCorridorHalfWidth,
                forward >= config.stepUpMinForward,
                forward <= config.stepUpMaxForward {
@@ -264,7 +283,7 @@ public final class CorridorAnalyzer {
                 }
             }
 
-            // 3. Body-corridor obstacle filtering.
+            // Body-corridor obstacle filtering.
             guard heightAboveFloor >= config.minObstacleHeightAboveFloor,
                   heightAboveFloor <= config.maxObstacleHeightAboveFloor else {
                 continue
@@ -286,6 +305,28 @@ public final class CorridorAnalyzer {
             let normalized = (deg + 45.0) / 90.0
             let binIdx = max(0, min(Self.polarBinCount - 1, Int(normalized * Float(Self.polarBinCount))))
             polarBinDistances[binIdx].append(horizDist)
+        }
+
+        // Evaluate staircase elevation profile across the 4 depth slices!
+        let (rawStairsUp, rawStairsDown) = detectStaircaseProfile(slices: stairSliceHeights)
+        if rawStairsUp {
+            consecutiveStairsUpFrames = min(config.stairsConfirmFrames + 2, consecutiveStairsUpFrames + 1)
+        } else {
+            consecutiveStairsUpFrames = max(0, consecutiveStairsUpFrames - 1)
+        }
+        if rawStairsDown {
+            consecutiveStairsDownFrames = min(config.stairsConfirmFrames + 2, consecutiveStairsDownFrames + 1)
+        } else {
+            consecutiveStairsDownFrames = max(0, consecutiveStairsDownFrames - 1)
+        }
+
+        let stairsState: StairsState
+        if consecutiveStairsDownFrames >= config.stairsConfirmFrames {
+            stairsState = .stairsDownAhead
+        } else if consecutiveStairsUpFrames >= config.stairsConfirmFrames {
+            stairsState = .stairsUpAhead
+        } else {
+            stairsState = .none
         }
 
         // Index detected people by their closest sector.
@@ -355,7 +396,6 @@ public final class CorridorAnalyzer {
                 let idx = min(entries.count - 1, max(0, Int(Float(entries.count) * 0.08)))
                 let rep = entries[idx]
 
-                // Compute qualitative height & width of the front-most object cluster (within +0.35m of rep.dist).
                 var maxH: Float = 0
                 var minRight: Float = rep.right
                 var maxRight: Float = rep.right
@@ -381,6 +421,22 @@ public final class CorridorAnalyzer {
                             proximity: config.proximity(for: fusedDist),
                             sampleCount: entries.count,
                             representativeWorldPoint: person.worldPosition
+                        )
+                    )
+                } else if sector == .center && stairsState == .stairsUpAhead {
+                    sectorReadings.append(
+                        SectorReading(
+                            sector: sector,
+                            distanceMeters: rep.dist,
+                            azimuthRadians: rep.azimuth,
+                            surfaceKind: .unknown,
+                            hardness: .hard,
+                            label: "stairs going up",
+                            qualitativeDescription: "stairs going up",
+                            isUserCorrected: false,
+                            proximity: config.proximity(for: rep.dist),
+                            sampleCount: entries.count,
+                            representativeWorldPoint: rep.point
                         )
                     )
                 } else {
@@ -409,7 +465,6 @@ public final class CorridorAnalyzer {
             }
         }
 
-        // Compute 19 polar bins for radar rendering & gap finding.
         var polarBins = Array(repeating: config.maxScanRangeMeters, count: Self.polarBinCount)
         for i in 0 ..< Self.polarBinCount {
             var values = polarBinDistances[i]
@@ -428,7 +483,6 @@ public final class CorridorAnalyzer {
         let centerReading = sectorReadings[Sector.center.rawValue]
         let (bestAzimuth, bestDist) = findClearestHeading(polarBins: polarBins)
 
-        // Require substantial deep points AND absence of continuous normal floor ahead!
         let looksLikeRealDropOff = (dropOffDeepCount >= config.dropOffMinSamples)
             && (visibleNormalFloorCount <= config.dropOffMaxVisibleFloorSamples)
             && (dropOffDeepCount > visibleNormalFloorCount * 2)
@@ -440,7 +494,7 @@ public final class CorridorAnalyzer {
         }
 
         let dropOffAlert: DropOffAlert
-        if consecutiveDropOffFrames >= config.dropOffConfirmFrames {
+        if consecutiveDropOffFrames >= config.dropOffConfirmFrames || stairsState == .stairsDownAhead {
             dropOffAlert = .confirmed
         } else if consecutiveDropOffFrames >= 2 {
             dropOffAlert = .possible
@@ -459,7 +513,12 @@ public final class CorridorAnalyzer {
         return SpatialSnapshot(
             timestamp: timestamp,
             userPositionXZ: SIMD2<Float>(basis.position.x, basis.position.z),
+            userForwardXZ: SIMD2<Float>(basis.horizontalForward.x, basis.horizontalForward.z),
+            userRightXZ: SIMD2<Float>(basis.horizontalRight.x, basis.horizontalRight.z),
             userYawRadians: basis.yawRadians,
+            relativeAltitudeMeters: relativeAlt,
+            floorLevel: floorLevel,
+            stairsState: stairsState,
             sectors: sectorReadings,
             centerDistanceMeters: centerReading.distanceMeters,
             nearestDistanceMeters: nearestReading.distanceMeters,
@@ -481,30 +540,91 @@ public final class CorridorAnalyzer {
         )
     }
 
-    /// Combines size, material/hardness, and object name into a natural qualitative phrase
-    /// (e.g., `"low soft fabric couch"`, `"tall wooden bookshelf"`, `"narrow hard door"`).
+    /// Detects a genuine staircase slope across 4 consecutive forward depth bands (0.55m -> 2.35m).
+    /// Distinguishes stairs (monotonically rising/falling surface across ≥ 3 bands) from vertical walls or flat furniture.
+    private func detectStaircaseProfile(slices: [[Float]]) -> (stairsUp: Bool, stairsDown: Bool) {
+        // Compute the median surface elevation of each populated depth slice.
+        var sliceMedians: [(index: Int, height: Float)] = []
+        for i in 0 ..< slices.count {
+            var vals = slices[i]
+            guard vals.count >= 6 else { continue }
+            vals.sort()
+            let median = vals[vals.count / 2]
+            sliceMedians.append((i, median))
+        }
+
+        guard sliceMedians.count >= 3 else { return (false, false) }
+
+        var risingSteps = 0
+        var fallingSteps = 0
+        var totalRise: Float = 0
+
+        for k in 0 ..< (sliceMedians.count - 1) {
+            let a = sliceMedians[k]
+            let b = sliceMedians[k + 1]
+            let dSlices = Float(b.index - a.index)
+            let deltaH = b.height - a.height
+            let risePerBand = deltaH / dSlices // 1 band = 0.45m forward
+
+            // Typical staircase: ~0.16–0.21m rise per ~0.28m tread -> ~0.25–0.36m rise per 0.45m band.
+            if risePerBand >= 0.14 && risePerBand <= 0.52 {
+                risingSteps += 1
+            } else if risePerBand <= -0.14 && risePerBand >= -0.58 {
+                fallingSteps += 1
+            }
+            totalRise += deltaH
+        }
+
+        let transitions = sliceMedians.count - 1
+        // Stairs Up: every band rises steadily, starts near floor level, and rises >= 0.36m total.
+        let isStairsUp = (risingSteps == transitions)
+            && (totalRise >= 0.36)
+            && (sliceMedians.first!.height >= -0.15 && sliceMedians.first!.height <= 0.55)
+
+        // Stairs Down: every band drops steadily below current floor, total drop <= -0.36m.
+        let isStairsDown = (fallingSteps == transitions)
+            && (totalRise <= -0.36)
+            && (sliceMedians.last!.height <= -0.30)
+
+        return (isStairsUp, isStairsDown)
+    }
+
+    /// Combines size, material/hardness, and object name into clean, grounded qualitative speech.
+    /// Strictly prevents attaching nonsensical size/material adjectives to people, walls, or pets.
     public static func composeQualitativeDescription(identity: ObjectIdentity, shape: ShapeDescriptor) -> String {
-        if identity.hardness == .person {
+        let lowerName = identity.name.lowercased()
+
+        // Never glue adjectives like "narrow" or "furry" onto people!
+        if identity.hardness == .person || lowerName == "person" || lowerName == "people" {
             return "person"
         }
 
-        let lowerName = identity.name.lowercased()
+        if identity.isUserCorrected {
+            if let mat = identity.materialDescriptor, !mat.isEmpty, !lowerName.contains(mat.lowercased()) {
+                return "\(mat) \(identity.name)"
+            }
+            return identity.name
+        }
+
+        let skipSizeNouns: Set<String> = ["wall", "floor", "ceiling", "stairs", "stairs going up", "stairs going down", "dog", "cat", "pet"]
         var parts: [String] = []
 
-        if let size = shape.sizeAdjective, !lowerName.contains(size) && lowerName != "wall" {
+        if let size = shape.sizeAdjective,
+           !skipSizeNouns.contains(lowerName),
+           !lowerName.contains(size) {
             parts.append(size)
         }
 
-        if let mat = identity.materialDescriptor, !mat.isEmpty, !lowerName.contains(mat.lowercased()) {
+        if let mat = identity.materialDescriptor,
+           !mat.isEmpty,
+           !lowerName.contains(mat.lowercased()),
+           Self.isCompatible(material: mat, noun: lowerName) {
             parts.append(mat)
-        } else if !identity.isUserCorrected {
-            switch identity.hardness {
-            case .soft where !lowerName.contains("soft"):
+        } else if lowerName == "object" || lowerName == "obstacle" {
+            if identity.hardness == .soft {
                 parts.append("soft")
-            case .hard where lowerName == "object" || lowerName == "obstacle":
+            } else if identity.hardness == .hard {
                 parts.append("hard")
-            default:
-                break
             }
         }
 
@@ -512,20 +632,40 @@ public final class CorridorAnalyzer {
         return parts.joined(separator: " ")
     }
 
+    private static func isCompatible(material: String, noun: String) -> Bool {
+        let m = material.lowercased()
+        let n = noun.lowercased()
+        // Prevent silly combinations like "tiled couch", "wooden dog", or "fabric refrigerator".
+        if n == "dog" || n == "cat" || n == "pet" || n == "plant" || n == "potted plant" {
+            return false
+        }
+        if (m == "tiled" || m == "stone" || m == "brick" || m == "concrete") &&
+            (n.contains("couch") || n.contains("sofa") || n.contains("bed") || n.contains("chair") || n.contains("pillow") || n.contains("curtain")) {
+            return false
+        }
+        if (m == "fabric" || m == "plush" || m == "soft") &&
+            (n.contains("refrigerator") || n.contains("oven") || n.contains("sink") || n.contains("mirror") || n.contains("television") || n.contains("window")) {
+            return false
+        }
+        return true
+    }
+
     private func resolveFloorY(worldPoints: [SIMD3<Float>], basis: CameraHeadingBasis) -> Float {
-        // If user climbed stairs so camera is now far above the anchored floor, allow recalibration upward.
+        // Track user's live vertical movement: if the user climbs/descends stairs, keep floorY synced to their feet!
+        let expectedFloorFromCamera = basis.position.y - currentCameraHeightOffset
+
         if let anchored = anchoredFloorY {
-            let heightAboveAnchored = basis.position.y - anchored
-            if heightAboveAnchored >= 0.75 && heightAboveAnchored <= 2.10 {
+            let deltaFromExpected = abs(anchored - expectedFloorFromCamera)
+            if deltaFromExpected <= 0.45 {
                 return anchored
             } else {
-                // User changed floor level (e.g. walked up/down stairs); re-estimate from scratch.
+                // User climbed or descended stairs beyond 0.45m; smoothly follow camera altitude until a new floor plane locks in.
                 anchoredFloorY = nil
                 hasExplicitFloorAnchor = false
+                estimatedFloorY = expectedFloorFromCamera
             }
         }
 
-        // Only consider points plausibly at floor level (0.85m to 1.85m below handheld camera).
         let minPossibleFloor = basis.position.y - 1.85
         let maxPossibleFloor = basis.position.y - 0.85
 
@@ -544,21 +684,24 @@ public final class CorridorAnalyzer {
 
         if candidates.count >= 24 {
             candidates.sort()
-            // Take the 5th percentile lowest point so low furniture doesn't pull the floor upward.
             let sampleY = candidates[Int(Float(candidates.count) * 0.05)]
             if let existing = estimatedFloorY {
-                if sampleY < existing {
-                    // Quickly adjust downward if we see a lower real floor.
-                    estimatedFloorY = existing * 0.6 + sampleY * 0.4
-                } else if abs(sampleY - existing) < 0.15 {
-                    estimatedFloorY = existing * 0.90 + sampleY * 0.10
+                if abs(sampleY - existing) < 0.25 {
+                    estimatedFloorY = existing * 0.75 + sampleY * 0.25
+                } else if abs(sampleY - expectedFloorFromCamera) < abs(existing - expectedFloorFromCamera) {
+                    // Rapidly adopt new floor altitude when finishing a staircase.
+                    estimatedFloorY = existing * 0.5 + sampleY * 0.5
                 }
             } else {
                 estimatedFloorY = sampleY
             }
+            let observedOffset = basis.position.y - (estimatedFloorY ?? sampleY)
+            if observedOffset >= 0.85 && observedOffset <= 1.85 {
+                currentCameraHeightOffset = currentCameraHeightOffset * 0.90 + observedOffset * 0.10
+            }
         }
 
-        return estimatedFloorY ?? (basis.position.y - config.defaultCameraHeightMeters)
+        return estimatedFloorY ?? expectedFloorFromCamera
     }
 
     private func findClearestHeading(polarBins: [Float]) -> (Float?, Float) {

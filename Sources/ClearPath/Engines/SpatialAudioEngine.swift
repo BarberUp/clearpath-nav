@@ -2,42 +2,135 @@ import AVFoundation
 import ClearPathCore
 import Foundation
 import QuartzCore
+import os
 
-/// Multi-zone 3D spatial audio engine using AVAudioEnvironmentNode.
-/// - Center (straight ahead): continuous sonar ping frequency smoothly reflects exact distance (~1 Hz at 2.6m -> ~10 Hz at 0.35m).
-/// - Left & Right ears: quieter peripheral awareness pings for nearby side obstacles (< 1.45m).
-/// - Material timbres: Hard (crisp woody knock), Soft (warm muffled low pulse), Person (friendly two-note chime).
+/// Continuous real-time 3D stereo sonar synthesizer using `AVAudioSourceNode` + `AVAudioEnvironmentNode`.
+/// - Far away (~2.6m): low frequency (~110–140 Hz) and very quiet.
+/// - Close (~0.35m): high frequency (~460–760 Hz) and loud.
+/// - Clear (> 2.6m): fades smoothly to complete silence.
+/// - Material timbres: Soft = pure warm sine, Hard = crisper harmonic tone, Person = warm shimmering musical fifth.
+/// - Stairs cues: gentle ascending arpeggio for Stairs Up, urgent descending arpeggio for Stairs Down.
 final class SpatialAudioEngine: NSObject {
-    private enum Zone: Int, CaseIterable {
-        case left = 0
-        case center = 1
-        case right = 2
+    private struct ToneTarget: Sendable {
+        var frequency: Double = 180.0
+        var amplitude: Double = 0.0
+        /// 0.0 = pure soft sine, 1.0 = crisp hard harmonic blend
+        var hardBlend: Double = 0.5
+        /// 0.0 = inanimate object, 1.0 = warm person fifth shimmer
+        var personBlend: Double = 0.0
+    }
+
+    /// Encapsulates a single glitch-free continuous tone oscillator with per-sample parameter slewing.
+    private final class ContinuousOscillator: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock(initialState: ToneTarget())
+        private let sampleRate: Double
+
+        private var phase: Double = 0
+        private var fifthPhase: Double = 0
+        private var lfoPhase: Double = 0
+        private var currentFreq: Double = 180.0
+        private var currentAmp: Double = 0.0
+        private var currentHard: Double = 0.5
+        private var currentPerson: Double = 0.0
+
+        init(sampleRate: Double) {
+            self.sampleRate = sampleRate
+        }
+
+        func setTarget(_ target: ToneTarget) {
+            lock.withLock { $0 = target }
+        }
+
+        func silence() {
+            lock.withLock { $0.amplitude = 0.0 }
+        }
+
+        func makeSourceNode(format: AVAudioFormat) -> AVAudioSourceNode {
+            AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+                guard let self else { return noErr }
+                let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                guard let buffer = abl.first,
+                      let out = buffer.mData?.assumingMemoryBound(to: Float.self) else {
+                    return noErr
+                }
+
+                let target = self.lock.withLock { $0 }
+                let twoPi = 2.0 * Double.pi
+                let invRate = 1.0 / self.sampleRate
+                let ampSlew = 0.0022
+                let freqSlew = 0.0018
+                let timbreSlew = 0.0020
+
+                for i in 0 ..< Int(frameCount) {
+                    self.currentAmp += (target.amplitude - self.currentAmp) * ampSlew
+                    self.currentFreq += (target.frequency - self.currentFreq) * freqSlew
+                    self.currentHard += (target.hardBlend - self.currentHard) * timbreSlew
+                    self.currentPerson += (target.personBlend - self.currentPerson) * timbreSlew
+
+                    if self.currentAmp < 0.0002 {
+                        out[i] = 0.0
+                        continue
+                    }
+
+                    let f = self.currentFreq
+                    self.phase += twoPi * f * invRate
+                    if self.phase >= twoPi { self.phase -= twoPi }
+
+                    self.fifthPhase += twoPi * (f * 1.5) * invRate
+                    if self.fifthPhase >= twoPi { self.fifthPhase -= twoPi }
+
+                    self.lfoPhase += twoPi * 4.2 * invRate
+                    if self.lfoPhase >= twoPi { self.lfoPhase -= twoPi }
+
+                    // Pure warm sine (Soft)
+                    let softWave = sin(self.phase)
+                    // Brighter resonant harmonic sheen (Hard)
+                    let hardWave = 0.68 * sin(self.phase)
+                        + 0.22 * sin(2.0 * self.phase)
+                        + 0.10 * sin(3.0 * self.phase)
+                    // Warm shimmering musical fifth (Person)
+                    let shimmer = 0.85 + 0.15 * sin(self.lfoPhase)
+                    let personWave = 0.65 * sin(self.phase) + 0.32 * sin(self.fifthPhase) * shimmer
+
+                    let inanimate = softWave * (1.0 - self.currentHard) + hardWave * self.currentHard
+                    let mixed = inanimate * (1.0 - self.currentPerson) + personWave * self.currentPerson
+
+                    out[i] = Float(mixed * self.currentAmp)
+                }
+                return noErr
+            }
+        }
     }
 
     private let engine = AVAudioEngine()
     private let environment = AVAudioEnvironmentNode()
-    private let leftPlayer = AVAudioPlayerNode()
-    private let centerPlayer = AVAudioPlayerNode()
-    private let rightPlayer = AVAudioPlayerNode()
-    private let chimePlayer = AVAudioPlayerNode()
-
     private let sampleRate: Double = 44_100
 
-    private var hardBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
-    private var softBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
-    private var personBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
-    private var neutralBuffers: [ProximityLevel: AVAudioPCMBuffer] = [:]
+    private let centerOsc: ContinuousOscillator
+    private let leftOsc: ContinuousOscillator
+    private let rightOsc: ContinuousOscillator
 
-    private var dropOffBuffer: AVAudioPCMBuffer?
+    private var centerNode: AVAudioSourceNode!
+    private var leftNode: AVAudioSourceNode!
+    private var rightNode: AVAudioSourceNode!
+    private let chimePlayer = AVAudioPlayerNode()
+
+    private var stairsUpBuffer: AVAudioPCMBuffer?
+    private var stairsDownBuffer: AVAudioPCMBuffer?
     private var openPathBuffer: AVAudioPCMBuffer?
+    private var previewHardBuffer: AVAudioPCMBuffer?
+    private var previewSoftBuffer: AVAudioPCMBuffer?
+    private var previewPersonBuffer: AVAudioPCMBuffer?
 
     private var isStarted = false
-    private var lastZonePingTime: [Zone: TimeInterval] = [.left: 0, .center: 0, .right: 0]
-    private var lastDropOffTime: TimeInterval = 0
+    private var lastStairChimeTime: TimeInterval = 0
 
     var onRouteChanged: ((Bool) -> Void)?
 
     override init() {
+        self.centerOsc = ContinuousOscillator(sampleRate: sampleRate)
+        self.leftOsc = ContinuousOscillator(sampleRate: sampleRate)
+        self.rightOsc = ContinuousOscillator(sampleRate: sampleRate)
         super.init()
         setupBuffers()
         setupGraph()
@@ -71,9 +164,7 @@ final class SpatialAudioEngine: NSObject {
         }
         do {
             try engine.start()
-            for player in allPlayers where !player.isPlaying {
-                player.play()
-            }
+            if !chimePlayer.isPlaying { chimePlayer.play() }
             isStarted = true
         } catch {
             isStarted = false
@@ -81,157 +172,176 @@ final class SpatialAudioEngine: NSObject {
     }
 
     func stop() {
-        for player in allPlayers {
-            player.stop()
-        }
+        silenceContinuousTones()
+        chimePlayer.stop()
         if engine.isRunning {
             engine.stop()
         }
         isStarted = false
     }
 
-    /// Drives continuous straight-ahead distance-frequency sonar plus gentler stereo side pings.
+    func silenceContinuousTones() {
+        centerOsc.silence()
+        leftOsc.silence()
+        rightOsc.silence()
+    }
+
+    /// Updates continuous 3D spatial tones and occasional staircase/drop-off chimes.
     func process(snapshot: SpatialSnapshot, enabled: Bool) {
-        guard enabled, snapshot.trackingGood else { return }
+        guard enabled, snapshot.trackingGood else {
+            silenceContinuousTones()
+            return
+        }
         if !isStarted || !engine.isRunning {
             start()
         }
 
         let now = CACurrentMediaTime()
 
-        if snapshot.dropOff == .confirmed {
-            if now - lastDropOffTime >= 0.90 {
-                lastDropOffTime = now
-                playDropOffChime()
+        // 1. Staircase & confirmed drop-off chimes (debounced so they never spam).
+        if snapshot.stairsState == .stairsDownAhead || snapshot.dropOff == .confirmed {
+            if now - lastStairChimeTime >= 1.65 {
+                lastStairChimeTime = now
+                playChime(stairsDownBuffer, position: AVAudio3DPoint(x: 0, y: -0.6, z: -0.9))
             }
-            return
+        } else if snapshot.stairsState == .stairsUpAhead {
+            if now - lastStairChimeTime >= 2.40 {
+                lastStairChimeTime = now
+                playChime(stairsUpBuffer, position: AVAudio3DPoint(x: 0, y: 0.45, z: -1.0))
+            }
         }
 
-        // 1. CENTER (primary distance gauge): smooth continuous ping frequency straight ahead up to 2.6m.
+        // 2. Primary continuous tone straight ahead (low & quiet when far -> high & loud when close).
         let centerReading = snapshot.sectors[Sector.center.rawValue]
-        scheduleCenterZone(reading: centerReading, now: now)
+        updateChannel(
+            oscillator: centerOsc,
+            node: centerNode,
+            reading: centerReading,
+            maxRange: 2.60,
+            maxAmplitude: 0.36,
+            stereoSpread: 1.15
+        )
 
-        // 2. LEFT & RIGHT (quieter peripheral stereo awareness): only ping when within 1.45m or when a person is nearby.
+        // 3. Subtle peripheral stereo tones for Left & Right when close (< 1.25m, or < 1.8m for person).
         let leftReading = closer(snapshot.sectors[Sector.farLeft.rawValue], snapshot.sectors[Sector.left.rawValue])
         let rightReading = closer(snapshot.sectors[Sector.right.rawValue], snapshot.sectors[Sector.farRight.rawValue])
 
-        scheduleSideZone(.left, reading: leftReading, player: leftPlayer, now: now)
-        scheduleSideZone(.right, reading: rightReading, player: rightPlayer, now: now)
+        let leftRange: Float = (leftReading.hardness == .person) ? 1.85 : 1.25
+        let rightRange: Float = (rightReading.hardness == .person) ? 1.85 : 1.25
+
+        updateChannel(
+            oscillator: leftOsc,
+            node: leftNode,
+            reading: leftReading,
+            maxRange: leftRange,
+            maxAmplitude: 0.13,
+            stereoSpread: 1.45
+        )
+        updateChannel(
+            oscillator: rightOsc,
+            node: rightNode,
+            reading: rightReading,
+            maxRange: rightRange,
+            maxAmplitude: 0.13,
+            stereoSpread: 1.45
+        )
     }
 
     func playOpenPathBeacon(azimuthRadians: Float) {
-        if !isStarted || !engine.isRunning {
-            start()
-        }
-        guard let buffer = openPathBuffer else { return }
+        if !isStarted || !engine.isRunning { start() }
         let dist: Float = 1.4
-        chimePlayer.position = AVAudio3DPoint(
-            x: sin(azimuthRadians) * dist,
-            y: 0.15,
-            z: -cos(azimuthRadians) * dist
+        playChime(
+            openPathBuffer,
+            position: AVAudio3DPoint(x: sin(azimuthRadians) * dist, y: 0.15, z: -cos(azimuthRadians) * dist)
         )
-        chimePlayer.scheduleBuffer(buffer, at: nil, options: [.interrupts], completionHandler: nil)
     }
 
     func playSampleTone(hardness: SurfaceHardness, azimuthRadians: Float = 0.0) {
-        if !isStarted || !engine.isRunning {
-            start()
+        if !isStarted || !engine.isRunning { start() }
+        let buf: AVAudioPCMBuffer?
+        switch hardness {
+        case .hard, .unknown: buf = previewHardBuffer
+        case .soft: buf = previewSoftBuffer
+        case .person: buf = previewPersonBuffer
         }
-        guard let buffer = bufferFor(hardness: hardness, proximity: .caution) else { return }
-        let dist: Float = 1.1
-        chimePlayer.position = AVAudio3DPoint(
-            x: sin(azimuthRadians) * dist,
-            y: 0.0,
-            z: -cos(azimuthRadians) * dist
+        let dist: Float = 1.0
+        playChime(
+            buf,
+            position: AVAudio3DPoint(x: sin(azimuthRadians) * dist, y: 0.0, z: -cos(azimuthRadians) * dist)
         )
-        chimePlayer.scheduleBuffer(buffer, at: nil, options: [.interrupts], completionHandler: nil)
-    }
-
-    private var allPlayers: [AVAudioPlayerNode] {
-        [leftPlayer, centerPlayer, rightPlayer, chimePlayer]
     }
 
     private func closer(_ a: SectorReading, _ b: SectorReading) -> SectorReading {
         a.distanceMeters <= b.distanceMeters ? a : b
     }
 
-    private func scheduleCenterZone(reading: SectorReading, now: TimeInterval) {
-        guard reading.distanceMeters <= 2.60, reading.proximity != .clear else { return }
-
-        // Continuous exponential distance-to-interval mapping:
-        // 2.60m -> ~0.96s (~1.0 Hz)
-        // 1.50m -> ~0.41s (~2.4 Hz)
-        // 0.90m -> ~0.19s (~5.2 Hz)
-        // 0.35m -> ~0.095s (~10.5 Hz)
-        let u = max(0.0, min(1.0, Double((reading.distanceMeters - 0.30) / 2.30)))
-        var interval = 0.095 + 0.87 * pow(u, 1.55)
-        if reading.hardness == .person {
-            // Leave room for the two-note person chime to breathe cleanly.
-            interval = max(0.20, interval * 1.15)
-        }
-
-        let lastTime = lastZonePingTime[.center] ?? 0
-        guard now - lastTime >= interval else { return }
-        lastZonePingTime[.center] = now
-
-        guard let buffer = bufferFor(hardness: reading.hardness, proximity: reading.proximity) else { return }
-
-        let dist = max(0.35, min(reading.distanceMeters, 2.8))
-        let az = reading.azimuthRadians
-        centerPlayer.position = AVAudio3DPoint(
-            x: sin(az) * dist,
-            y: reading.hardness == .person ? 0.12 : 0.0,
-            z: -cos(az) * dist
-        )
-        centerPlayer.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-    }
-
-    private func scheduleSideZone(
-        _ zone: Zone,
+    private func updateChannel(
+        oscillator: ContinuousOscillator,
+        node: AVAudioSourceNode,
         reading: SectorReading,
-        player: AVAudioPlayerNode,
-        now: TimeInterval
+        maxRange: Float,
+        maxAmplitude: Double,
+        stereoSpread: Float
     ) {
-        let sideRange: Float = (reading.hardness == .person) ? 2.10 : 1.45
-        guard reading.distanceMeters <= sideRange, reading.proximity != .clear else { return }
-
-        // Keep peripheral pings calmer so straight-ahead frequency remains crystal clear.
-        let u = max(0.0, min(1.0, Double(reading.distanceMeters - 0.35) / Double(sideRange - 0.35)))
-        let stagger: TimeInterval = (zone == .left) ? 0.04 : 0.11
-        let interval = 0.38 + 0.55 * u + stagger
-
-        let lastTime = lastZonePingTime[zone] ?? 0
-        guard now - lastTime >= interval else { return }
-        lastZonePingTime[zone] = now
-
-        guard let buffer = bufferFor(hardness: reading.hardness, proximity: reading.proximity) else { return }
-
-        let dist = max(0.40, min(reading.distanceMeters, 2.6))
-        let stereoAz = max(-Float.pi / 2.1, min(Float.pi / 2.1, reading.azimuthRadians * 1.45))
-        player.position = AVAudio3DPoint(
-            x: sin(stereoAz) * dist,
-            y: reading.hardness == .person ? 0.12 : 0.0,
-            z: -cos(stereoAz) * dist
-        )
-        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-    }
-
-    private func bufferFor(hardness: SurfaceHardness, proximity: ProximityLevel) -> AVAudioPCMBuffer? {
-        switch hardness {
-        case .hard:
-            return hardBuffers[proximity]
-        case .soft:
-            return softBuffers[proximity]
-        case .person:
-            return personBuffers[proximity]
-        case .unknown:
-            return neutralBuffers[proximity]
+        let d = reading.distanceMeters
+        guard d <= maxRange, reading.proximity != .clear else {
+            oscillator.silence()
+            return
         }
+
+        // Closeness: 0.0 at maxRange (far) -> 1.0 at 0.30m (very close)
+        let closeness = max(0.0, min(1.0, Double((maxRange - d) / max(0.25, maxRange - 0.30))))
+
+        // Smooth exponential pitch glide + quiet-to-loud amplitude ramp
+        let frequency: Double
+        let hardBlend: Double
+        let personBlend: Double
+
+        switch reading.hardness {
+        case .soft:
+            // Warm, softer, lower pitch register
+            frequency = 110.0 * pow(4.0, closeness) // 110 Hz (far) -> 440 Hz (close)
+            hardBlend = 0.0
+            personBlend = 0.0
+        case .person:
+            // Melodic register with warm musical fifth shimmer
+            frequency = 210.0 * pow(2.6, closeness) // 210 Hz -> 546 Hz
+            hardBlend = 0.25
+            personBlend = 1.0
+        case .hard:
+            // Brighter, crisper harmonic tone across wide range
+            frequency = 140.0 * pow(5.4, closeness) // 140 Hz (far) -> 756 Hz (close)
+            hardBlend = 1.0
+            personBlend = 0.0
+        case .unknown:
+            frequency = 130.0 * pow(4.8, closeness)
+            hardBlend = 0.45
+            personBlend = 0.0
+        }
+
+        let amplitude = 0.028 + (maxAmplitude - 0.028) * pow(closeness, 1.75)
+
+        let az = max(-Float.pi / 2.1, min(Float.pi / 2.1, reading.azimuthRadians * stereoSpread))
+        let spatialDist = max(0.35, min(d, 2.8))
+        node.position = AVAudio3DPoint(
+            x: sin(az) * spatialDist,
+            y: reading.hardness == .person ? 0.12 : 0.0,
+            z: -cos(az) * spatialDist
+        )
+
+        oscillator.setTarget(
+            ToneTarget(
+                frequency: frequency,
+                amplitude: amplitude,
+                hardBlend: hardBlend,
+                personBlend: personBlend
+            )
+        )
     }
 
-    private func playDropOffChime() {
-        guard let buffer = dropOffBuffer else { return }
-        chimePlayer.position = AVAudio3DPoint(x: 0, y: -0.6, z: -0.9)
+    private func playChime(_ buffer: AVAudioPCMBuffer?, position: AVAudio3DPoint) {
+        guard let buffer else { return }
+        chimePlayer.position = position
         chimePlayer.scheduleBuffer(buffer, at: nil, options: [.interrupts], completionHandler: nil)
     }
 
@@ -241,42 +351,46 @@ final class SpatialAudioEngine: NSObject {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
-            // Non-fatal; playback will retry on next frame.
+            // Non-fatal
         }
     }
 
     private func setupGraph() {
         let monoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
 
-        engine.attach(environment)
-        for player in allPlayers {
-            engine.attach(player)
-            engine.connect(player, to: environment, format: monoFormat)
-        }
+        centerNode = centerOsc.makeSourceNode(format: monoFormat)
+        leftNode = leftOsc.makeSourceNode(format: monoFormat)
+        rightNode = rightOsc.makeSourceNode(format: monoFormat)
 
-        // Keep center distance gauge prominent and side peripheral cues gentle.
-        centerPlayer.volume = 1.0
-        leftPlayer.volume = 0.50
-        rightPlayer.volume = 0.50
-        chimePlayer.volume = 0.95
+        engine.attach(environment)
+        engine.attach(centerNode)
+        engine.attach(leftNode)
+        engine.attach(rightNode)
+        engine.attach(chimePlayer)
+
+        engine.connect(centerNode, to: environment, format: monoFormat)
+        engine.connect(leftNode, to: environment, format: monoFormat)
+        engine.connect(rightNode, to: environment, format: monoFormat)
+        engine.connect(chimePlayer, to: environment, format: monoFormat)
 
         environment.listenerPosition = AVAudio3DPoint(x: 0, y: 0, z: 0)
         environment.listenerAngularOrientation = AVAudio3DAngularOrientation(yaw: 0, pitch: 0, roll: 0)
         environment.distanceAttenuationParameters.distanceAttenuationModel = .inverse
-        environment.distanceAttenuationParameters.referenceDistance = 0.60
-        environment.distanceAttenuationParameters.maximumDistance = 4.2
-        environment.distanceAttenuationParameters.rolloffFactor = 1.15
+        environment.distanceAttenuationParameters.referenceDistance = 0.70
+        environment.distanceAttenuationParameters.maximumDistance = 4.5
+        environment.distanceAttenuationParameters.rolloffFactor = 0.85
 
         engine.connect(environment, to: engine.mainMixerNode, format: nil)
-        engine.mainMixerNode.outputVolume = 0.92
+        engine.mainMixerNode.outputVolume = 0.90
     }
 
     private func updateSpatialRenderingMode() {
         let headphones = isHeadphonesConnected
         let algo: AVAudio3DMixingRenderingAlgorithm = headphones ? .HRTFHQ : .equalPowerPanning
-        for player in allPlayers {
-            player.renderingAlgorithm = algo
-        }
+        centerNode.renderingAlgorithm = algo
+        leftNode.renderingAlgorithm = algo
+        rightNode.renderingAlgorithm = algo
+        chimePlayer.renderingAlgorithm = algo
         onRouteChanged?(headphones)
     }
 
@@ -314,100 +428,69 @@ final class SpatialAudioEngine: NSObject {
     }
 
     private func setupBuffers() {
-        // 1. HARD: crisp woody/glassy percussive tap
-        hardBuffers[.notice] = makeHardKnockBuffer(fundamental: 587.33, duration: 0.050, gain: 0.28)
-        hardBuffers[.caution] = makeHardKnockBuffer(fundamental: 783.99, duration: 0.045, gain: 0.36)
-        hardBuffers[.stop] = makeHardKnockBuffer(fundamental: 1046.50, duration: 0.038, gain: 0.45)
+        stairsUpBuffer = makeArpeggioBuffer(freqs: [523.25, 659.25, 783.99], stepDuration: 0.08, gain: 0.34)
+        stairsDownBuffer = makeArpeggioBuffer(freqs: [880.0, 659.25, 440.0], stepDuration: 0.085, gain: 0.42)
+        openPathBuffer = makeArpeggioBuffer(freqs: [523.25, 783.99], stepDuration: 0.075, gain: 0.30)
 
-        // 2. SOFT: warm, pillowy, low-pitched muffled pulse
-        softBuffers[.notice] = makeSoftCushionBuffer(fundamental: 196.00, duration: 0.125, gain: 0.32)
-        softBuffers[.caution] = makeSoftCushionBuffer(fundamental: 246.94, duration: 0.105, gain: 0.38)
-        softBuffers[.stop] = makeSoftCushionBuffer(fundamental: 311.13, duration: 0.085, gain: 0.45)
-
-        // 3. PERSON: warm two-note musical chime
-        personBuffers[.notice] = makeTwoToneBuffer(freq1: 440.00, freq2: 554.37, toneDuration: 0.065, gain: 0.30)
-        personBuffers[.caution] = makeTwoToneBuffer(freq1: 523.25, freq2: 659.25, toneDuration: 0.060, gain: 0.36)
-        personBuffers[.stop] = makeTwoToneBuffer(freq1: 587.33, freq2: 880.00, toneDuration: 0.052, gain: 0.44)
-
-        // 4. UNKNOWN: neutral marimba ping
-        neutralBuffers[.notice] = makeMarimbaBuffer(fundamental: 392.00, duration: 0.070, gain: 0.25)
-        neutralBuffers[.caution] = makeMarimbaBuffer(fundamental: 523.25, duration: 0.060, gain: 0.32)
-        neutralBuffers[.stop] = makeMarimbaBuffer(fundamental: 739.99, duration: 0.050, gain: 0.40)
-
-        dropOffBuffer = makeTwoToneBuffer(freq1: 880, freq2: 440, toneDuration: 0.095, gain: 0.46)
-        openPathBuffer = makeTwoToneBuffer(freq1: 523.25, freq2: 783.99, toneDuration: 0.075, gain: 0.32)
+        // 0.65s sweeping previews so the user can hear far->close continuous pitch & timbre!
+        previewHardBuffer = makeSweepPreviewBuffer(startFreq: 180, endFreq: 560, hardBlend: 1.0, personBlend: 0.0)
+        previewSoftBuffer = makeSweepPreviewBuffer(startFreq: 120, endFreq: 340, hardBlend: 0.0, personBlend: 0.0)
+        previewPersonBuffer = makeSweepPreviewBuffer(startFreq: 240, endFreq: 420, hardBlend: 0.25, personBlend: 1.0)
     }
 
-    private func makeHardKnockBuffer(fundamental: Double, duration: Double, gain: Float) -> AVAudioPCMBuffer? {
-        makeMonoBuffer(duration: duration) { t, _ in
-            let attack = min(1.0, t / 0.0015)
-            let bodyDecay = exp(-t / (duration * 0.26))
-            let partialDecay = exp(-t / (duration * 0.12))
-            let wave = sin(2.0 * .pi * fundamental * t) * bodyDecay
-                + 0.38 * sin(2.0 * .pi * fundamental * 2.756 * t) * partialDecay
-                + 0.14 * sin(2.0 * .pi * fundamental * 4.10 * t) * partialDecay
-            return Float(wave * attack) * gain
-        }
-    }
-
-    private func makeSoftCushionBuffer(fundamental: Double, duration: Double, gain: Float) -> AVAudioPCMBuffer? {
-        makeMonoBuffer(duration: duration) { t, total in
-            let attackDur = min(0.024, total * 0.30)
-            let attack = t < attackDur ? 0.5 * (1.0 - cos(.pi * t / attackDur)) : 1.0
-            let releaseStart = total * 0.35
-            let decay = t <= releaseStart ? 1.0 : exp(-(t - releaseStart) / (total * 0.32))
-            let wave = sin(2.0 * .pi * fundamental * t)
-                + 0.08 * sin(2.0 * .pi * fundamental * 2.0 * t)
-            return Float(wave * attack * decay) * gain
-        }
-    }
-
-    private func makeMarimbaBuffer(fundamental: Double, duration: Double, gain: Float) -> AVAudioPCMBuffer? {
-        makeMonoBuffer(duration: duration) { t, _ in
-            let attack = min(1.0, t / 0.005)
-            let decay = exp(-t / (duration * 0.34))
-            let wave = sin(2.0 * .pi * fundamental * t)
-                + 0.20 * sin(2.0 * .pi * fundamental * 2.0 * t)
-            return Float(wave * attack * decay) * gain
-        }
-    }
-
-    private func makeTwoToneBuffer(
-        freq1: Double,
-        freq2: Double,
-        toneDuration: Double,
-        gain: Float
+    private func makeSweepPreviewBuffer(
+        startFreq: Double,
+        endFreq: Double,
+        hardBlend: Double,
+        personBlend: Double
     ) -> AVAudioPCMBuffer? {
-        let totalDuration = toneDuration * 2.0
-        return makeMonoBuffer(duration: totalDuration) { t, _ in
-            let isSecond = t >= toneDuration
-            let localT = isSecond ? (t - toneDuration) : t
-            let freq = isSecond ? freq2 : freq1
+        let duration = 0.65
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return nil }
+        let frames = AVAudioFrameCount(sampleRate * duration)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let out = buffer.floatChannelData?[0] else { return nil }
+        buffer.frameLength = frames
 
-            let attack = min(1.0, localT / 0.006)
-            let decay = exp(-localT / (toneDuration * 0.45))
-            let wave = sin(2.0 * .pi * freq * localT) + 0.16 * sin(2.0 * .pi * freq * 2.0 * localT)
-            return Float(wave * attack * decay) * gain
+        var phase = 0.0
+        var fifthPhase = 0.0
+        let twoPi = 2.0 * Double.pi
+        for i in 0 ..< Int(frames) {
+            let p = Double(i) / Double(frames)
+            let freq = startFreq * pow(endFreq / startFreq, p)
+            phase += twoPi * freq / sampleRate
+            fifthPhase += twoPi * (freq * 1.5) / sampleRate
+
+            let fadeIn = min(1.0, p / 0.10)
+            let fadeOut = min(1.0, (1.0 - p) / 0.15)
+            let amp = (0.08 + 0.26 * p) * fadeIn * fadeOut
+
+            let softW = sin(phase)
+            let hardW = 0.68 * sin(phase) + 0.22 * sin(2.0 * phase) + 0.10 * sin(3.0 * phase)
+            let personW = 0.65 * sin(phase) + 0.32 * sin(fifthPhase)
+            let inanimate = softW * (1.0 - hardBlend) + hardW * hardBlend
+            let mixed = inanimate * (1.0 - personBlend) + personW * personBlend
+            out[i] = Float(mixed * amp)
         }
+        return buffer
     }
 
-    private func makeMonoBuffer(
-        duration: Double,
-        generator: (_ time: Double, _ totalDuration: Double) -> Float
-    ) -> AVAudioPCMBuffer? {
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
-            return nil
-        }
-        let frameCount = AVAudioFrameCount(sampleRate * duration)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
-              let channel = buffer.floatChannelData?[0] else {
-            return nil
-        }
-        buffer.frameLength = frameCount
+    private func makeArpeggioBuffer(freqs: [Double], stepDuration: Double, gain: Float) -> AVAudioPCMBuffer? {
+        let total = stepDuration * Double(freqs.count)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return nil }
+        let frames = AVAudioFrameCount(sampleRate * total)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let out = buffer.floatChannelData?[0] else { return nil }
+        buffer.frameLength = frames
 
-        for i in 0 ..< Int(frameCount) {
-            let t = Double(i) / sampleRate
-            channel[i] = generator(t, duration)
+        let stepFrames = Int(sampleRate * stepDuration)
+        for i in 0 ..< Int(frames) {
+            let idx = min(freqs.count - 1, i / max(1, stepFrames))
+            let localIdx = i - idx * stepFrames
+            let t = Double(localIdx) / sampleRate
+            let attack = min(1.0, t / 0.006)
+            let decay = exp(-t / (stepDuration * 0.45))
+            let wave = sin(2.0 * .pi * freqs[idx] * t) + 0.16 * sin(4.0 * .pi * freqs[idx] * t)
+            out[i] = Float(wave * attack * decay) * gain
         }
         return buffer
     }

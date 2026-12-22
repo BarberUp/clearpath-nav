@@ -65,6 +65,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
 
     func commitUserCorrection(
         at worldPoint: SIMD3<Float>,
+        floorLevel: Int,
         name: String,
         materialDescriptor: String?,
         hardness: SurfaceHardness,
@@ -80,6 +81,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             )
             self.mapStore.recordUserCorrection(
                 at: worldPoint,
+                floorLevel: floorLevel,
                 name: name,
                 materialDescriptor: materialDescriptor,
                 hardness: hardness
@@ -180,17 +182,19 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             cameraTransform: frame.camera.transform,
             timestamp: timestamp,
             onNewIdentity: { [weak self] worldPt, identity in
-                self?.mapStore.upsertAutoObject(at: worldPt, identity: identity)
+                self?.mapStore.upsertAutoObject(at: worldPt, floorLevel: snapshot.floorLevel, identity: identity)
             }
         )
 
-        // 5. Continuously build the 2D occupancy floorplan when tracking is healthy.
+        // 5. Continuously build the self-healing 2D occupancy floorplan (ray-carving + strict person exclusion).
         if trackingGood {
             let floorY = snapshot.estimatedFloorY ?? (basis.position.y - analyzer.config.defaultCameraHeightMeters)
             mapStore.ingestFrame(
                 worldPoints: points,
                 basis: basis,
                 floorY: floorY,
+                floorLevel: snapshot.floorLevel,
+                detectedPeople: detectedPeople,
                 hardnessForPoint: { [weak self] pt in
                     guard let self else { return .unknown }
                     let meshKind = self.meshTracker.lookupSurface(near: pt, maxRadiusMeters: 0.40)
@@ -198,8 +202,8 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
                 }
             )
 
-            // Publish map snapshots to UI at ~5 Hz to keep rendering smooth and battery-friendly.
-            if timestamp - lastMapPublishTimestamp >= 0.20 {
+            // Publish map snapshots to UI at ~10 Hz so heading-up rotation feels smooth and instantaneous.
+            if timestamp - lastMapPublishTimestamp >= 0.10 {
                 lastMapPublishTimestamp = timestamp
                 onMapSnapshot?(mapStore.renderSnapshot())
             }
@@ -509,6 +513,7 @@ final class NavigationCoordinator: ObservableObject {
     /// Snapshots the object currently straight ahead so the user can correct/teach it via text.
     func beginObjectCorrection() {
         hapticEngine.playGestureConfirm()
+        audioEngine.silenceContinuousTones()
         let center = snapshot.sectors[Sector.center.rawValue]
         let worldPt = center.representativeWorldPoint ?? processor.fallbackPointAhead(distance: min(center.distanceMeters, 1.5))
         let featurePrint = processor.latestCenterFeaturePrint()
@@ -541,6 +546,7 @@ final class NavigationCoordinator: ObservableObject {
 
         processor.commitUserCorrection(
             at: pending.worldPoint,
+            floorLevel: snapshot.floorLevel,
             name: trimmed,
             materialDescriptor: materialDescriptor,
             hardness: hardness,
@@ -558,10 +564,17 @@ final class NavigationCoordinator: ObservableObject {
     private func handleSnapshot(_ newSnapshot: SpatialSnapshot) {
         self.snapshot = newSnapshot
 
-        guard isRunning, !isPaused, pendingCorrection == nil else { return }
+        guard isRunning, !isPaused, pendingCorrection == nil else {
+            audioEngine.silenceContinuousTones()
+            return
+        }
 
         if !newSnapshot.trackingGood {
             statusBanner = "Warming up tracking — move phone gently."
+        } else if newSnapshot.stairsState == .stairsDownAhead {
+            statusBanner = "STAIRS DOWN AHEAD"
+        } else if newSnapshot.stairsState == .stairsUpAhead {
+            statusBanner = "STAIRS UP AHEAD"
         } else if newSnapshot.dropOff == .confirmed {
             statusBanner = "WARNING: Drop-off detected ahead!"
         } else if newSnapshot.tiltStatus == .tooHigh {

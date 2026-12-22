@@ -1,6 +1,6 @@
 import Foundation
 
-/// Converts spatial snapshots into rich qualitative spoken descriptions and calm alerts.
+/// Converts spatial snapshots into clean qualitative spoken descriptions and calm alerts.
 public enum CueFormatter {
     public static func directionPhrase(azimuthRadians: Float) -> String {
         let deg = azimuthRadians * 180.0 / .pi
@@ -48,27 +48,31 @@ public enum CueFormatter {
 
         var parts: [String] = []
 
-        if snapshot.dropOff == .confirmed {
+        if snapshot.stairsState == .stairsDownAhead {
+            parts.append("Stairs going down ahead.")
+        } else if snapshot.stairsState == .stairsUpAhead {
+            parts.append("Stairs going up ahead.")
+        } else if snapshot.dropOff == .confirmed {
             parts.append("Warning, drop-off directly ahead.")
         } else if snapshot.stepUpDetected {
             parts.append("Low step ahead.")
         }
 
         let center = snapshot.sectors[Sector.center.rawValue]
-        if center.proximity == .clear {
-            parts.append("Clear straight ahead for \(formattedMeters(center.distanceMeters)).")
-        } else {
-            parts.append("\(capitalizedSentence(center.qualitativeDescription)) ahead at \(formattedMeters(center.distanceMeters)).")
+        if snapshot.stairsState == .none {
+            if center.proximity == .clear {
+                parts.append("Clear straight ahead for \(formattedMeters(center.distanceMeters)).")
+            } else {
+                parts.append("\(capitalizedSentence(center.qualitativeDescription)) ahead at \(formattedMeters(center.distanceMeters)).")
+            }
         }
 
-        // Explicitly announce a nearby person if not already the center object.
         if let person = snapshot.nearestPerson,
            person.distanceMeters <= 3.0,
            center.surfaceKind != .person {
             parts.append("Person \(directionPhrase(azimuthRadians: person.azimuthRadians)) at \(formattedMeters(person.distanceMeters)).")
         }
 
-        // Mention closest side obstacle if within caution range.
         let left = snapshot.sectors[Sector.left.rawValue]
         let right = snapshot.sectors[Sector.right.rawValue]
         if left.proximity >= .caution && left.distanceMeters <= right.distanceMeters && left.surfaceKind != .person {
@@ -78,6 +82,7 @@ public enum CueFormatter {
         }
 
         if center.proximity >= .caution,
+           snapshot.stairsState == .none,
            let openAz = snapshot.clearestHeadingAzimuthRadians,
            snapshot.clearestHeadingDistanceMeters > center.distanceMeters + 0.55 {
             parts.append("Open path \(directionPhrase(azimuthRadians: openAz)).")
@@ -86,10 +91,15 @@ public enum CueFormatter {
         return parts.joined(separator: " ")
     }
 
-    /// Automatic high-priority callout when voice mode is enabled.
     public static func automaticAlert(_ snapshot: SpatialSnapshot) -> (text: String, urgent: Bool)? {
         guard snapshot.trackingGood else { return nil }
 
+        if snapshot.stairsState == .stairsDownAhead {
+            return ("Stairs going down ahead.", true)
+        }
+        if snapshot.stairsState == .stairsUpAhead {
+            return ("Stairs going up ahead.", false)
+        }
         if snapshot.dropOff == .confirmed {
             return ("Careful, drop-off ahead.", true)
         }

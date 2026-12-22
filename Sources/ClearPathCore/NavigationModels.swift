@@ -11,7 +11,6 @@ public enum Sector: Int, CaseIterable, Sendable, Identifiable {
 
     public var id: Int { rawValue }
 
-    /// Center azimuth in radians (negative = left, positive = right).
     public var centerAzimuthRadians: Float {
         switch self {
         case .farLeft: return -36.0 * .pi / 180.0
@@ -95,7 +94,6 @@ public enum SurfaceKind: String, Codable, Sendable {
     }
 }
 
-/// Acoustic material category used to pick distinct 3D spatial sonar timbres.
 public enum SurfaceHardness: String, Codable, CaseIterable, Identifiable, Sendable {
     case hard
     case soft
@@ -114,7 +112,12 @@ public enum SurfaceHardness: String, Codable, CaseIterable, Identifiable, Sendab
     }
 }
 
-/// Rich object identity fused from user corrections, Apple Vision labels, and ARKit mesh classification.
+public enum StairsState: Equatable, Sendable {
+    case none
+    case stairsUpAhead
+    case stairsDownAhead
+}
+
 public struct ObjectIdentity: Sendable, Equatable {
     public let name: String
     public let materialDescriptor: String?
@@ -134,7 +137,6 @@ public struct ObjectIdentity: Sendable, Equatable {
     }
 }
 
-/// Qualitative 3D shape attributes inferred from LiDAR cluster geometry.
 public struct ShapeDescriptor: Sendable, Equatable {
     public let heightMeters: Float
     public let widthMeters: Float
@@ -158,7 +160,6 @@ public struct ShapeDescriptor: Sendable, Equatable {
     }
 }
 
-/// A person detected via Apple Vision and localized in 3D via LiDAR depth.
 public struct DetectedPerson: Sendable {
     public let worldPosition: SIMD3<Float>
     public let distanceMeters: Float
@@ -245,14 +246,11 @@ public struct CorridorConfig: Sendable {
     public var maxScanRangeMeters: Float = 4.50
     public var minScanRangeMeters: Float = 0.25
 
-    /// Vertical slice above the floor considered a body-corridor obstacle.
     public var minObstacleHeightAboveFloor: Float = 0.16
     public var maxObstacleHeightAboveFloor: Float = 2.05
 
-    /// Fallback camera height above the floor before a floor plane is detected.
     public var defaultCameraHeightMeters: Float = 1.18
 
-    /// Strict drop-off detection parameters to avoid false positives from furniture or lighting.
     public var dropOffDepthBelowFloor: Float = -0.26
     public var dropOffCorridorHalfWidth: Float = 0.42
     public var dropOffMinForward: Float = 0.70
@@ -261,7 +259,6 @@ public struct CorridorConfig: Sendable {
     public var dropOffMaxVisibleFloorSamples: Int = 6
     public var dropOffConfirmFrames: Int = 5
 
-    /// Low step / threshold / bottom-stair detection band.
     public var stepUpMinHeight: Float = 0.12
     public var stepUpMaxHeight: Float = 0.34
     public var stepUpMinForward: Float = 0.45
@@ -269,11 +266,11 @@ public struct CorridorConfig: Sendable {
     public var stepUpMinSamples: Int = 8
     public var stepUpConfirmFrames: Int = 4
 
-    /// Minimum obstacle samples in a sector/bin to suppress single-pixel noise.
+    public var stairsConfirmFrames: Int = 4
+
     public var minSamplesPerSector: Int = 4
     public var minSamplesPerPolarBin: Int = 2
 
-    /// Pitch guardrails in degrees (0° = level horizon, negative = tilted down).
     public var minPitchDegrees: Float = -52.0
     public var maxPitchDegrees: Float = 16.0
 
@@ -302,7 +299,6 @@ public struct CameraHeadingBasis: Sendable {
         pitchRadians * 180.0 / .pi
     }
 
-    /// World-space heading angle in radians on the XZ plane (`atan2(forward.x, -forward.z)`).
     public var yawRadians: Float {
         atan2(horizontalForward.x, -horizontalForward.z)
     }
@@ -365,7 +361,14 @@ public struct SectorReading: Sendable, Identifiable {
 public struct SpatialSnapshot: Sendable {
     public let timestamp: TimeInterval
     public let userPositionXZ: SIMD2<Float>
+    public let userForwardXZ: SIMD2<Float>
+    public let userRightXZ: SIMD2<Float>
     public let userYawRadians: Float
+    /// Live vertical altitude relative to where scanning started (in meters; positive = went upstairs).
+    public let relativeAltitudeMeters: Float
+    /// Discrete floor index (~2.4m per story) so upstairs and downstairs maps stay separated.
+    public let floorLevel: Int
+    public let stairsState: StairsState
     public let sectors: [SectorReading]
     public let centerDistanceMeters: Float
     public let nearestDistanceMeters: Float
@@ -382,14 +385,18 @@ public struct SpatialSnapshot: Sendable {
     public let tiltStatus: TiltStatus
     public let pitchDegrees: Float
     public let estimatedFloorY: Float?
-    /// 19 angular bins from -45° to +45° (5° per bin), each holding clearance in meters.
     public let polarBinsMeters: [Float]
     public let trackingGood: Bool
 
     public static let empty = SpatialSnapshot(
         timestamp: 0,
         userPositionXZ: SIMD2<Float>(0, 0),
+        userForwardXZ: SIMD2<Float>(0, -1),
+        userRightXZ: SIMD2<Float>(1, 0),
         userYawRadians: 0,
+        relativeAltitudeMeters: 0,
+        floorLevel: 0,
+        stairsState: .none,
         sectors: Sector.allCases.map {
             SectorReading(
                 sector: $0,

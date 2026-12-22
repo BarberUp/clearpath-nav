@@ -158,6 +158,14 @@ struct ContentView: View {
                 Text("PAUSED")
                     .font(.title2.bold())
                     .foregroundStyle(.white.opacity(0.75))
+            } else if coordinator.snapshot.stairsState == .stairsDownAhead {
+                Label("STAIRS DOWN", systemImage: "figure.stairs")
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.red)
+            } else if coordinator.snapshot.stairsState == .stairsUpAhead {
+                Label("STAIRS UP", systemImage: "figure.stairs")
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.mint)
             } else if coordinator.snapshot.dropOff == .confirmed {
                 Text("DROP-OFF")
                     .font(.title2.weight(.heavy))
@@ -183,7 +191,8 @@ struct ContentView: View {
                 .foregroundStyle(.white.opacity(0.72))
                 .lineLimit(1)
 
-            Text("\(coordinator.mapSnapshot.objects.count) pins · \(coordinator.mapSnapshot.occupiedCells.count) cells")
+            let altStr = String(format: "%+.1fm", coordinator.snapshot.relativeAltitudeMeters)
+            Text("Alt \(altStr) · Fl \(coordinator.snapshot.floorLevel) · \(coordinator.mapSnapshot.objects.count) pins")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.mint.opacity(0.85))
         }
@@ -496,8 +505,9 @@ private struct EyesClosedGuideSheet: View {
                     }
                 }
 
-                Section("Straight-Ahead Distance Frequency") {
-                    Text("Ping speed straight ahead smoothly increases as you approach an object (~1 ping/sec at 2.6m up to ~10 pings/sec at 0.35m). Side obstacles (< 1.45m) play more softly in your left or right ear.")
+                Section("Continuous 3D Spatial Tone") {
+                    Text("When clear (> 2.6m), the tone fades silent. As an object approaches, the continuous tone smoothly rises from low & quiet (~120 Hz) to high & loud (~750 Hz). Soft items sound like a pure warm sine, hard objects have a brighter resonant sheen, and people play a warm shimmering fifth.")
+                    Text("Stairs Up plays a gentle rising 3-note arpeggio; Stairs Down plays a descending 3-note chime.")
                 }
 
                 Section("Gestures") {

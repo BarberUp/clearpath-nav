@@ -7,9 +7,8 @@ import Vision
 
 /// On-device Apple Vision recognizer (zero external models) for:
 /// 1. Real-time person detection (`VNDetectHumanRectanglesRequest`) fused with LiDAR torso depth.
-/// 2. Rich object naming, material adjectives, and Hard/Soft classification (`VNClassifyImageRequest`).
-/// 3. Visual appearance memory (`VNGenerateImageFeaturePrintRequest`) so user-corrected objects are
-///    recognized again even if moved or seen in a new spot.
+/// 2. Curated household object naming + high-confidence material adjectives + Hard/Soft classification.
+/// 3. Visual appearance memory (`VNGenerateImageFeaturePrintRequest`) for user-taught objects.
 final class VisionObjectRecognizer {
     private struct VoxelKey: Hashable {
         let x: Int
@@ -42,76 +41,131 @@ final class VisionObjectRecognizer {
     private var learnedVisualObjects: [LearnedVisualObject] = []
     private var latestCenterFeaturePrint: VNFeaturePrintObservation?
 
-    private let personScanInterval: TimeInterval = 0.18 // ~5.5 Hz
+    private let personScanInterval: TimeInterval = 0.18
     private let personTTL: TimeInterval = 0.55
-    private let classifyScanInterval: TimeInterval = 0.28 // ~3.5 Hz
-    private let featurePrintInterval: TimeInterval = 0.65 // ~1.5 Hz
+    private let classifyScanInterval: TimeInterval = 0.30
+    private let featurePrintInterval: TimeInterval = 0.80
     private let identityTTL: TimeInterval = 5.0
 
-    // Generic scene/meta tags to skip when selecting a concrete object noun.
-    private static let ignoredGenericLabels: Set<String> = [
-        "indoor", "indoors", "room", "interior", "structure", "material", "furniture",
-        "home", "house", "building", "architecture", "design", "decor", "surface",
-        "pattern", "color", "light", "shadow", "dark", "bright", "empty", "space",
-        "living_room", "bedroom", "kitchen", "bathroom", "office", "hallway",
-        "flooring", "ceiling", "wall", "background", "close_up", "closeup",
-        "horizontal", "vertical", "rectangle", "square", "object", "thing", "still_life"
+    // Curated mapping from Apple Vision identifiers -> clean human object noun + natural hardness.
+    // Using a curated vocabulary eliminates nonsensical labels like "tile people", "narrow furry people", "apparel", etc.
+    private static let curatedObjects: [(keyword: String, noun: String, hardness: SurfaceHardness)] = [
+        // Soft furniture & textiles
+        ("couch", "couch", .soft),
+        ("sofa", "couch", .soft),
+        ("loveseat", "couch", .soft),
+        ("armchair", "armchair", .soft),
+        ("recliner", "armchair", .soft),
+        ("bed", "bed", .soft),
+        ("mattress", "bed", .soft),
+        ("pillow", "pillow", .soft),
+        ("cushion", "cushion", .soft),
+        ("blanket", "blanket", .soft),
+        ("curtain", "curtain", .soft),
+        ("drape", "curtain", .soft),
+        ("towel", "towel", .soft),
+        ("carpet", "rug", .soft),
+        ("rug", "rug", .soft),
+        ("beanbag", "beanbag", .soft),
+        ("plush", "stuffed toy", .soft),
+        ("teddy", "stuffed toy", .soft),
+        ("backpack", "backpack", .soft),
+        ("suitcase", "suitcase", .hard),
+        ("luggage", "suitcase", .hard),
+
+        // Pets & plants
+        ("dog", "dog", .soft),
+        ("puppy", "dog", .soft),
+        ("cat", "cat", .soft),
+        ("kitten", "cat", .soft),
+        ("houseplant", "potted plant", .soft),
+        ("potted_plant", "potted plant", .soft),
+        ("plant", "plant", .soft),
+        ("flower", "plant", .soft),
+        ("shrub", "bush", .soft),
+        ("bush", "bush", .soft),
+        ("tree", "tree", .hard),
+
+        // Hard furniture & architecture
+        ("dining_table", "dining table", .hard),
+        ("coffee_table", "coffee table", .hard),
+        ("table", "table", .hard),
+        ("desk", "desk", .hard),
+        ("chair", "chair", .hard),
+        ("stool", "stool", .hard),
+        ("bench", "bench", .hard),
+        ("bookcase", "bookshelf", .hard),
+        ("bookshelf", "bookshelf", .hard),
+        ("shelf", "shelf", .hard),
+        ("cabinet", "cabinet", .hard),
+        ("cupboard", "cabinet", .hard),
+        ("dresser", "dresser", .hard),
+        ("drawer", "dresser", .hard),
+        ("countertop", "counter", .hard),
+        ("counter", "counter", .hard),
+        ("doorway", "doorway", .hard),
+        ("door", "door", .hard),
+        ("window", "window", .hard),
+        ("mirror", "mirror", .hard),
+        ("staircase", "stairs", .hard),
+        ("stairs", "stairs", .hard),
+        ("railing", "railing", .hard),
+        ("banister", "railing", .hard),
+        ("fireplace", "fireplace", .hard),
+        ("radiator", "radiator", .hard),
+        ("pillar", "pillar", .hard),
+        ("column", "pillar", .hard),
+
+        // Appliances & electronics
+        ("refrigerator", "refrigerator", .hard),
+        ("fridge", "refrigerator", .hard),
+        ("oven", "oven", .hard),
+        ("stove", "stove", .hard),
+        ("microwave", "microwave", .hard),
+        ("dishwasher", "dishwasher", .hard),
+        ("washer", "washing machine", .hard),
+        ("sink", "sink", .hard),
+        ("bathtub", "bathtub", .hard),
+        ("shower", "shower", .hard),
+        ("toilet", "toilet", .hard),
+        ("television", "television", .hard),
+        ("monitor", "monitor", .hard),
+        ("laptop", "laptop", .hard),
+        ("computer", "computer", .hard),
+        ("lamp", "lamp", .hard),
+        ("piano", "piano", .hard),
+        ("bicycle", "bicycle", .hard),
+        ("bike", "bicycle", .hard),
+        ("trash", "trash can", .hard),
+        ("wastebasket", "trash can", .hard),
+        ("box", "box", .hard),
+        ("carton", "box", .hard)
     ]
 
+    // Strict high-confidence material adjectives (no "fur" or "tile" leaks onto unrelated objects).
     private static let materialMap: [(keyword: String, adjective: String, hardness: SurfaceHardness)] = [
         ("wood", "wooden", .hard),
-        ("timber", "wooden", .hard),
-        ("lumber", "wooden", .hard),
+        ("hardwood", "wooden", .hard),
         ("metal", "metal", .hard),
         ("steel", "metal", .hard),
-        ("iron", "metal", .hard),
-        ("aluminum", "metal", .hard),
         ("glass", "glass", .hard),
-        ("mirror", "glass", .hard),
         ("stone", "stone", .hard),
         ("marble", "stone", .hard),
-        ("granite", "stone", .hard),
         ("brick", "brick", .hard),
         ("concrete", "concrete", .hard),
-        ("ceramic", "ceramic", .hard),
-        ("tile", "tiled", .hard),
-        ("plastic", "plastic", .hard),
         ("fabric", "fabric", .soft),
-        ("textile", "fabric", .soft),
-        ("cloth", "fabric", .soft),
-        ("linen", "fabric", .soft),
-        ("cotton", "fabric", .soft),
-        ("wool", "soft wool", .soft),
-        ("plush", "plush", .soft),
-        ("fur", "furry", .soft),
-        ("velvet", "soft", .soft),
         ("upholster", "upholstered", .soft),
         ("leather", "leather", .soft)
     ]
 
-    private static let softKeywords: [String] = [
-        "couch", "sofa", "bed", "pillow", "cushion", "blanket", "bedding", "mattress",
-        "curtain", "drape", "cloth", "clothing", "garment", "fabric", "textile", "linen",
-        "towel", "carpet", "rug", "plush", "stuffed", "teddy", "armchair", "beanbag",
-        "upholster", "fur", "wool", "sweater", "jacket", "coat", "shirt", "laundry",
-        "pet", "dog", "cat", "plant", "houseplant", "foliage", "bush", "shrub", "flower",
-        "tree", "grass", "leaf", "leaves", "moss", "sponge", "foam", "backpack", "bag"
-    ]
-
-    private static let hardKeywords: [String] = [
-        "wall", "door", "table", "desk", "cabinet", "counter", "countertop", "wood",
-        "metal", "glass", "mirror", "window", "stone", "brick", "concrete", "tile",
-        "ceramic", "porcelain", "appliance", "refrigerator", "fridge", "oven", "stove",
-        "microwave", "dishwasher", "television", "tv", "monitor", "screen", "computer",
-        "laptop", "shelf", "bookcase", "bookshelf", "drawer", "stairs", "staircase",
-        "railing", "pole", "pillar", "column", "sink", "bathtub", "toilet", "floor",
-        "hardwood", "marble", "granite", "steel", "iron", "plastic", "radiator",
-        "fireplace", "car", "vehicle", "bicycle", "scooter", "bench", "fence", "gate",
-        "lamp", "bottle", "cup", "mug", "box", "crate", "stool", "piano", "instrument"
-    ]
-
     private static let personKeywords: [String] = [
-        "person", "people", "human", "man", "woman", "child", "boy", "girl", "face", "portrait"
+        "person", "people", "human", "man", "woman", "child", "boy", "girl", "face", "portrait", "adult", "crowd"
+    ]
+
+    private static let softInferenceKeywords: [String] = [
+        "couch", "sofa", "bed", "pillow", "cushion", "blanket", "curtain", "rug", "carpet",
+        "towel", "fabric", "cloth", "plush", "stuffed", "beanbag", "dog", "cat", "pet",
+        "plant", "bush", "soft", "armchair", "loveseat", "mattress", "backpack", "laundry"
     ]
 
     func reset() {
@@ -125,27 +179,22 @@ final class VisionObjectRecognizer {
         lock.unlock()
     }
 
-    /// Captures the current pre-sheet center visual fingerprint so the app recognizes this object again visually.
     func snapshotLatestCenterFeaturePrint() -> VNFeaturePrintObservation? {
         lock.lock()
         defer { lock.unlock() }
         return latestCenterFeaturePrint
     }
 
-    /// Teaches the visual appearance memory a user-corrected object label and hardness.
     func learnVisualObject(featurePrint: VNFeaturePrintObservation, identity: ObjectIdentity) {
         lock.lock()
-        // Keep up to 40 learned visual templates (most recent kept).
         learnedVisualObjects.append(LearnedVisualObject(featurePrint: featurePrint, identity: identity))
         if learnedVisualObjects.count > 40 {
             learnedVisualObjects.removeFirst()
         }
-        // Clear short-lived voxel guesses so the newly learned label takes effect immediately.
         identityCache.removeAll()
         lock.unlock()
     }
 
-    /// Detects upright people in the camera frame (~5.5 Hz) and fuses with LiDAR torso depth.
     func detectPeopleIfNeeded(
         capturedImage: CVPixelBuffer,
         depthData: ARDepthData,
@@ -205,7 +254,7 @@ final class VisionObjectRecognizer {
         detected.reserveCapacity(observations.count)
 
         for obs in observations {
-            guard obs.confidence >= 0.42 else { continue }
+            guard obs.confidence >= 0.45 else { continue }
             let box = obs.boundingBox
             guard box.width >= 0.04, box.height >= 0.08 else { continue }
 
@@ -281,7 +330,6 @@ final class VisionObjectRecognizer {
         return detected
     }
 
-    /// Resolves rich object identity near `worldPoint` from Vision voxel cache or ARKit mesh defaults.
     func lookupIdentity(near worldPoint: SIMD3<Float>, meshKind: SurfaceKind, timestamp: TimeInterval) -> ObjectIdentity {
         if meshKind == .person {
             return ObjectIdentity(name: "person", materialDescriptor: nil, hardness: .person)
@@ -303,8 +351,6 @@ final class VisionObjectRecognizer {
         )
     }
 
-    /// Periodically refreshes the center visual fingerprint (~1.5 Hz) and classifies the nearest active obstacle (~3.5 Hz),
-    /// matching against user-learned visual templates first before falling back to Apple Vision's 1,000-class taxonomy.
     func classifyAndLearnIfNeeded(
         snapshot: SpatialSnapshot,
         capturedImage: CVPixelBuffer,
@@ -313,7 +359,7 @@ final class VisionObjectRecognizer {
         timestamp: TimeInterval,
         onNewIdentity: ((SIMD3<Float>, ObjectIdentity) -> Void)? = nil
     ) {
-        // 1. Refresh center visual feature print (~1.2 Hz) and return early so at most one heavy Vision request runs per frame.
+        // 1. Refresh center visual feature print (~1.2 Hz) on its own frame so frame time stays snappy.
         if timestamp - lastFeaturePrintTime >= featurePrintInterval {
             lastFeaturePrintTime = timestamp
             let fpRequest = VNGenerateImageFeaturePrintRequest()
@@ -328,7 +374,7 @@ final class VisionObjectRecognizer {
             return
         }
 
-        // 2. Classify the closest active non-person obstacle (~3.5 Hz).
+        // 2. Classify the closest active non-person obstacle (~3.3 Hz).
         guard timestamp - lastClassifyScanTime >= classifyScanInterval else { return }
 
         lock.lock()
@@ -374,7 +420,6 @@ final class VisionObjectRecognizer {
 
         let handler = VNImageRequestHandler(cvPixelBuffer: capturedImage, orientation: .right, options: [:])
 
-        // 2a. Check user-learned visual appearance templates first!
         if !learnedTemplates.isEmpty {
             let fpReq = VNGenerateImageFeaturePrintRequest()
             fpReq.regionOfInterest = roi
@@ -389,7 +434,6 @@ final class VisionObjectRecognizer {
             }
         }
 
-        // 2b. Otherwise run Apple Vision's 1,000-class taxonomy to get concrete object noun + material + hardness.
         let classifyReq = VNClassifyImageRequest()
         classifyReq.regionOfInterest = roi
         do {
@@ -412,8 +456,6 @@ final class VisionObjectRecognizer {
         _ current: VNFeaturePrintObservation,
         against templates: [LearnedVisualObject]
     ) -> ObjectIdentity? {
-        // iOS 17+ Revision 2 uses L2-normalized vectors (max 2.0, same object ~< 0.56);
-        // iOS 16 Revision 1 uses unnormalized vectors (same object ~< 11.0).
         let threshold: Float
         if #available(iOS 17.0, *) {
             threshold = 0.56
@@ -439,76 +481,74 @@ final class VisionObjectRecognizer {
         return bestIdentity
     }
 
-    /// Parses concrete object noun, material adjective, and Hard/Soft/Person category from Vision observations.
+    /// Parses concrete household object noun, high-confidence material adjective, and Hard/Soft/Person category.
     static func parseIdentity(from observations: [VNClassificationObservation]) -> ObjectIdentity? {
-        var softScore: Float = 0
-        var hardScore: Float = 0
-        var personScore: Float = 0
-
-        var bestNoun: String?
-        var bestMaterial: String?
-        var materialHardness: SurfaceHardness?
+        var bestCurated: (noun: String, hardness: SurfaceHardness, conf: Float)?
+        var bestMaterial: (adj: String, hardness: SurfaceHardness, conf: Float)?
+        var personConf: Float = 0
 
         for obs in observations.prefix(12) {
-            guard obs.confidence >= 0.16 else { continue }
+            guard obs.confidence >= 0.20 else { continue }
             let raw = obs.identifier.lowercased()
 
-            if personKeywords.contains(where: { raw.contains($0) }) {
-                personScore += obs.confidence
-            } else if softKeywords.contains(where: { raw.contains($0) }) {
-                softScore += obs.confidence
-            } else if hardKeywords.contains(where: { raw.contains($0) }) {
-                hardScore += obs.confidence
+            // Any confident person/people tag immediately overrides raw object guessing cleanly.
+            if personKeywords.contains(where: { raw == $0 || raw.contains($0) }) {
+                personConf = max(personConf, obs.confidence)
+                continue
             }
 
-            if bestMaterial == nil {
-                for entry in materialMap where raw.contains(entry.keyword) {
-                    bestMaterial = entry.adjective
-                    materialHardness = entry.hardness
+            if bestCurated == nil, obs.confidence >= 0.26 {
+                for entry in curatedObjects where raw == entry.keyword || raw.contains(entry.keyword) {
+                    bestCurated = (entry.noun, entry.hardness, obs.confidence)
                     break
                 }
             }
 
-            if bestNoun == nil,
-               obs.confidence >= 0.24,
-               !ignoredGenericLabels.contains(raw),
-               !materialMap.contains(where: { $0.keyword == raw }) {
-                bestNoun = raw.replacingOccurrences(of: "_", with: " ")
+            // Only attach a material adjective when Vision is genuinely confident (>= 0.36).
+            if bestMaterial == nil, obs.confidence >= 0.36 {
+                for m in materialMap where raw == m.keyword || raw.contains(m.keyword) {
+                    bestMaterial = (m.adjective, m.hardness, obs.confidence)
+                    break
+                }
             }
         }
 
-        let hardness: SurfaceHardness
-        if personScore >= 0.50 && personScore >= max(softScore, hardScore) {
+        if personConf >= 0.42 && personConf >= (bestCurated?.conf ?? 0) {
             return ObjectIdentity(name: "person", materialDescriptor: nil, hardness: .person)
-        } else if softScore >= 0.20 && softScore > hardScore * 1.05 {
-            hardness = .soft
-        } else if hardScore >= 0.20 && hardScore >= softScore {
-            hardness = .hard
-        } else if let mh = materialHardness {
-            hardness = mh
-        } else {
-            hardness = .unknown
         }
 
-        guard let noun = bestNoun else {
-            if hardness == .unknown && bestMaterial == nil { return nil }
-            return ObjectIdentity(name: "object", materialDescriptor: bestMaterial, hardness: hardness)
+        if let curated = bestCurated {
+            let matAdj: String?
+            if let mat = bestMaterial, mat.hardness == curated.hardness {
+                matAdj = mat.adj
+            } else {
+                matAdj = nil
+            }
+            return ObjectIdentity(
+                name: curated.noun,
+                materialDescriptor: matAdj,
+                hardness: curated.hardness
+            )
         }
 
-        return ObjectIdentity(name: noun, materialDescriptor: bestMaterial, hardness: hardness)
+        if let mat = bestMaterial {
+            return ObjectIdentity(
+                name: "object",
+                materialDescriptor: mat.adj,
+                hardness: mat.hardness
+            )
+        }
+
+        return nil
     }
 
-    /// Infers sensible default hardness when a user types an object name (e.g. "couch" -> soft, "door" -> hard).
     static func inferHardness(fromUserText text: String) -> SurfaceHardness {
         let lower = text.lowercased()
         if personKeywords.contains(where: { lower.contains($0) }) {
             return .person
         }
-        if softKeywords.contains(where: { lower.contains($0) }) {
+        if softInferenceKeywords.contains(where: { lower.contains($0) }) {
             return .soft
-        }
-        if hardKeywords.contains(where: { lower.contains($0) }) {
-            return .hard
         }
         return .hard
     }

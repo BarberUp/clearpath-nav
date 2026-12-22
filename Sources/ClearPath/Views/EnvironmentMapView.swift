@@ -2,8 +2,8 @@ import ClearPathCore
 import SwiftUI
 
 /// Full-screen live 2D environment map built as you walk around.
-/// Shows explored floor, hard walls/furniture, soft furniture, walked breadcrumb path,
-/// auto-recognized & user-taught object pins, detected people, and your live heading cone.
+/// Uses exact dot-product projection onto `userRightXZ` / `userForwardXZ` so heading-up orientation
+/// is always rock-solid and straight-ahead is always UP on screen.
 struct EnvironmentMapView: View {
     let map: MapRenderSnapshot
     let snapshot: SpatialSnapshot
@@ -14,19 +14,25 @@ struct EnvironmentMapView: View {
         Canvas { context, size in
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.56)
             let userPos = map.userPositionXZ
-            // In heading-up mode, rotate the world by -userYaw so straight-ahead always points UP (-Y on screen).
-            let rotation: Float = headingUp ? -map.userYawRadians : 0.0
-            let cosR = cos(rotation)
-            let sinR = sin(rotation)
+            let forward = map.userForwardXZ
+            let right = map.userRightXZ
 
             func worldToScreen(_ wx: Float, _ wz: Float) -> CGPoint {
-                let dx = wx - userPos.x
-                let dz = wz - userPos.y
-                let rx = dx * cosR + dz * sinR
-                let rz = -dx * sinR + dz * cosR
+                let worldXZ = SIMD2<Float>(wx, wz)
+                let offsetMeters: SIMD2<Float>
+                if headingUp {
+                    offsetMeters = EnvironmentMapStore.projectWorldToHeadingUp(
+                        worldXZ: worldXZ,
+                        userXZ: userPos,
+                        forwardXZ: forward,
+                        rightXZ: right
+                    )
+                } else {
+                    offsetMeters = worldXZ - userPos
+                }
                 return CGPoint(
-                    x: center.x + CGFloat(rx) * pixelsPerMeter,
-                    y: center.y + CGFloat(rz) * pixelsPerMeter
+                    x: center.x + CGFloat(offsetMeters.x) * pixelsPerMeter,
+                    y: center.y + CGFloat(offsetMeters.y) * pixelsPerMeter
                 )
             }
 
@@ -59,7 +65,7 @@ struct EnvironmentMapView: View {
                 guard pt.x >= -cellPx, pt.x <= size.width + cellPx,
                       pt.y >= -cellPx, pt.y <= size.height + cellPx else { continue }
                 let rect = CGRect(x: pt.x - halfCell, y: pt.y - halfCell, width: cellPx, height: cellPx)
-                context.fill(Path(rect), with: .color(Color.teal.opacity(0.13)))
+                context.fill(Path(rect), with: .color(Color.teal.opacity(0.14)))
             }
 
             // 3. Occupied walls & furniture cells colored by material hardness
@@ -71,15 +77,15 @@ struct EnvironmentMapView: View {
                       pt.y >= -cellPx, pt.y <= size.height + cellPx else { continue }
 
                 let rect = CGRect(x: pt.x - halfCell, y: pt.y - halfCell, width: cellPx, height: cellPx)
-                let confidenceAlpha = min(0.95, 0.35 + Double(cell.hits) * 0.08)
+                let alpha = 0.35 + Double(cell.confidence) * 0.60
                 let color: Color
                 switch cell.kind {
                 case .hard:
-                    color = Color.orange.opacity(confidenceAlpha)
+                    color = Color.orange.opacity(alpha)
                 case .soft:
-                    color = Color.purple.opacity(confidenceAlpha)
+                    color = Color.purple.opacity(alpha)
                 case .unknown:
-                    color = Color.white.opacity(confidenceAlpha * 0.72)
+                    color = Color.white.opacity(alpha * 0.72)
                 case .free:
                     color = Color.teal.opacity(0.12)
                 }
@@ -103,7 +109,9 @@ struct EnvironmentMapView: View {
 
             // 5. Camera 90° field-of-view cone from user position
             let coneRadius = CGFloat(2.6) * pixelsPerMeter
-            let headingScreenAngle: Double = headingUp ? -Double.pi / 2.0 : (-Double.pi / 2.0 + Double(map.userYawRadians))
+            let headingScreenAngle: Double = headingUp
+                ? -Double.pi / 2.0
+                : Double(atan2(forward.y, forward.x))
             var fovCone = Path()
             fovCone.move(to: center)
             fovCone.addArc(
@@ -144,7 +152,7 @@ struct EnvironmentMapView: View {
                 context.draw(labelText, at: CGPoint(x: pt.x, y: pt.y - 14))
             }
 
-            // 7. Live detected person marker on the map
+            // 7. Live detected person marker (never baked into walls!)
             if let person = snapshot.nearestPerson {
                 let pt = worldToScreen(person.worldPosition.x, person.worldPosition.z)
                 var ring = Path()

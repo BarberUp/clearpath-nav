@@ -523,7 +523,11 @@ public final class EnvironmentMapStore {
         return true
     }
 
-    private func cellKey(x: Float, z: Float, floor: Int) -> MapCellKey {
-        MapCellKey(gx: Int(floor(x / cellSize)), gz: Int(floor(z / cellSize)), floor: floor)
+    private func cellKey(x: Float, z: Float, floor floorLevel: Int) -> MapCellKey {
+        MapCellKey(
+            gx: Int(Foundation.floor(x / cellSize)),
+            gz: Int(Foundation.floor(z / cellSize)),
+            floor: floorLevel
+        )
     }
 }

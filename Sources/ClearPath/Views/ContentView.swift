@@ -411,10 +411,11 @@ private struct GeminiSettingsSheet: View {
     @State private var isTesting: Bool = false
 
     private let modelPresets = [
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
         "gemini-3.6-flash",
-        "gemini-3.8-flash",
-        "gemini-2.0-flash"
+        "gemini-2.0-flash-lite"
     ]
 
     init(client: GeminiVisionClient, lastRuntimeError: String) {

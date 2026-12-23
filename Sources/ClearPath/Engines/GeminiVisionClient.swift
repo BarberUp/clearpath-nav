@@ -29,11 +29,14 @@ enum GeminiError: LocalizedError {
 /// - Passes API key via `x-goog-api-key` header.
 /// - Discovers active Flash models via `GET /v1beta/models` during Test Connection and on 404 fallback.
 final class GeminiVisionClient {
-    static let defaultModel = "gemini-2.5-flash"
+    static let defaultModel = "gemini-2.5-flash-lite"
     static let fallbackModels = [
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
         "gemini-3.6-flash",
         "gemini-3.8-flash",
+        "gemini-2.0-flash-lite",
         "gemini-2.0-flash"
     ]
 
@@ -171,32 +174,52 @@ final class GeminiVisionClient {
     }
 
     /// Lightweight two-step diagnostic test:
-    /// 1. Queries `GET /v1beta/models` to verify network + API key and discover active Flash models.
-    /// 2. Sends one tiny generation ping to the verified model.
+    /// 1. Queries `GET /v1beta/models` to verify network + API key and discover active Flash / Flash-Lite models.
+    /// 2. Tries candidates (preferring high-quota Flash-Lite models) until one succeeds without 404/429 and saves it.
     func testConnection() async throws -> String {
         let key = apiKey
         guard !key.isEmpty else { throw GeminiError.missingAPIKey }
 
-        // Step 1: Discover active flash models for this exact key (fast GET).
-        let discovered = try await listAvailableFlashModels(apiKey: key)
-        if !discovered.isEmpty, !discovered.contains(selectedModel) {
-            if let preferred = discovered.first(where: { $0.contains("2.5-flash") && !$0.contains("lite") })
-                ?? discovered.first(where: { $0.contains("flash") && !$0.contains("lite") })
-                ?? discovered.last {
-                selectedModel = preferred
-            }
+        let discovered = (try? await listAvailableFlashModels(apiKey: key)) ?? []
+        var candidates: [String] = []
+        // Prefer user's current selection first, then Flash-Lite models (highest Free-tier quota), then standard Flash.
+        let orderedDiscovered = discovered.sorted { lhs, rhs in
+            let lhsLite = lhs.contains("lite")
+            let rhsLite = rhs.contains("lite")
+            if lhsLite != rhsLite { return lhsLite }
+            return lhs > rhs
+        }
+        for model in ([selectedModel] + Self.fallbackModels + orderedDiscovered) where !candidates.contains(model) {
+            candidates.append(model)
         }
 
-        // Step 2: Run a quick generation ping on the verified model.
-        let response = try await callWithThinkingRetry(
-            model: selectedModel,
-            apiKey: key,
-            prompt: "Reply with just: Gemini ready.",
-            jpegData: nil,
-            jsonMode: false,
-            maxOutputTokens: 256
-        )
-        return "Connected (\(selectedModel)): \(response.trimmingCharacters(in: .whitespacesAndNewlines))"
+        var lastError: Error = GeminiError.invalidResponse(detail: "No working Flash model found")
+        for model in candidates {
+            do {
+                let response = try await callWithThinkingRetry(
+                    model: model,
+                    apiKey: key,
+                    prompt: "Reply with just: Gemini ready.",
+                    jpegData: nil,
+                    jsonMode: false,
+                    maxOutputTokens: 256
+                )
+                selectedModel = model
+                return "Connected (\(model)): \(response.trimmingCharacters(in: .whitespacesAndNewlines))"
+            } catch let err as GeminiError {
+                lastError = err
+                if case .apiError(let code, let msg) = err {
+                    let lower = msg.lowercased()
+                    if code == 404 || code == 429 || lower.contains("not found") || lower.contains("not supported") || lower.contains("quota") {
+                        continue
+                    }
+                }
+                throw err
+            } catch {
+                throw error
+            }
+        }
+        throw lastError
     }
 
     private func generateWithFallback(
@@ -231,7 +254,7 @@ final class GeminiVisionClient {
                 lastError = err
                 if case .apiError(let code, let msg) = err {
                     let lower = msg.lowercased()
-                    if code == 404 || lower.contains("not found") || lower.contains("not supported") {
+                    if code == 404 || code == 429 || lower.contains("not found") || lower.contains("not supported") || lower.contains("quota") {
                         continue
                     }
                 }
@@ -242,16 +265,33 @@ final class GeminiVisionClient {
             }
         }
 
-        if let discovered = try? await listAvailableFlashModels(apiKey: apiKey).last {
-            selectedModel = discovered
-            return try await callWithThinkingRetry(
-                model: discovered,
-                apiKey: apiKey,
-                prompt: prompt,
-                jpegData: jpegData,
-                jsonMode: jsonMode,
-                maxOutputTokens: maxOutputTokens
-            )
+        if let discovered = try? await listAvailableFlashModels(apiKey: apiKey) {
+            let ordered = discovered.sorted { lhs, rhs in
+                let lhsLite = lhs.contains("lite")
+                let rhsLite = rhs.contains("lite")
+                if lhsLite != rhsLite { return lhsLite }
+                return lhs > rhs
+            }
+            for model in ordered where !candidates.contains(model) {
+                do {
+                    let text = try await callWithThinkingRetry(
+                        model: model,
+                        apiKey: apiKey,
+                        prompt: prompt,
+                        jpegData: jpegData,
+                        jsonMode: jsonMode,
+                        maxOutputTokens: maxOutputTokens
+                    )
+                    selectedModel = model
+                    return text
+                } catch let err as GeminiError {
+                    lastError = err
+                    if case .apiError(let code, _) = err, (code == 404 || code == 429) {
+                        continue
+                    }
+                    throw err
+                }
+            }
         }
 
         throw lastError

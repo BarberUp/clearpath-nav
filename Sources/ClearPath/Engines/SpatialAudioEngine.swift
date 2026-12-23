@@ -186,17 +186,45 @@ final class SpatialAudioEngine: NSObject {
         isStarted = false
     }
 
-    func silenceContinuousTones() {
+    func silenceObstacleTones() {
         centerOsc.silence()
         leftOsc.silence()
         rightOsc.silence()
+    }
+
+    func silenceContinuousTones() {
+        silenceObstacleTones()
         beaconOsc.silence()
+    }
+
+    /// Plays staircase, drop-off, and glass/mirror hazard chimes independently of obstacle sonar.
+    func playHazardChimesIfNeeded(snapshot: SpatialSnapshot) {
+        guard snapshot.trackingGood else { return }
+        if !isStarted || !engine.isRunning { start() }
+        let now = CACurrentMediaTime()
+
+        if snapshot.stairsState == .stairsDownAhead || snapshot.dropOff == .confirmed {
+            if now - lastStairChimeTime >= 1.65 {
+                lastStairChimeTime = now
+                playChime(stairsDownBuffer, position: AVAudio3DPoint(x: 0, y: -0.6, z: -0.9))
+            }
+        } else if snapshot.stairsState == .stairsUpAhead || snapshot.stairsState == .stairsAhead {
+            if now - lastStairChimeTime >= 2.40 {
+                lastStairChimeTime = now
+                playChime(stairsUpBuffer, position: AVAudio3DPoint(x: 0, y: 0.45, z: -1.0))
+            }
+        } else if snapshot.glassHazard != .none {
+            if now - lastGlassChimeTime >= 2.40 {
+                lastGlassChimeTime = now
+                playChime(glassBuffer, position: AVAudio3DPoint(x: 0, y: 0.1, z: -0.95))
+            }
+        }
     }
 
     /// Drives the pure-tonal navigation beacon:
     /// - On heading (`|error| <= 14°`): completely silent.
-    /// - Off heading (`|error| > 14°`): smooth stereo tone placed in the ear you should turn toward,
-    ///   getting louder and higher the further off-heading you are, preserving environment material timbre.
+    /// - Off heading (`|error| > 14°`): clear, unmistakable stereo tone placed in the ear to turn toward,
+    ///   getting louder and higher the further off-heading you are, with environment material qualities.
     func updateNavigationBeacon(
         state: ActiveNavigationState?,
         environmentHardness: SurfaceHardness,
@@ -218,7 +246,6 @@ final class SpatialAudioEngine: NSObject {
         let errRad = nav.headingErrorRadians
         let absErr = abs(errRad)
         let deadzone = IndoorPathfinder.onHeadingToleranceRadians
-        // Normalized off-heading severity: 0.0 just outside 14° -> 1.0 at 180° (facing opposite way).
         let offRatio = max(0.0, min(1.0, Double((absErr - deadzone) / (Float.pi - deadzone))))
 
         let hardBlend: Double
@@ -238,15 +265,15 @@ final class SpatialAudioEngine: NSObject {
             personBlend = 0.0
         }
 
-        // Smooth pitch rise (200 Hz slightly off -> 560 Hz turned backwards) and volume ramp (quiet -> loud).
-        let frequency = 200.0 * pow(2.8, offRatio)
-        let amplitude = 0.05 + 0.34 * pow(offRatio, 1.25)
+        // Smooth pitch rise (210 Hz slightly off -> 620 Hz turned opposite) and bold quiet->loud ramp.
+        let frequency = 210.0 * pow(2.95, offRatio)
+        let amplitude = 0.09 + 0.42 * pow(offRatio, 1.15)
 
-        // Spatialize strongly toward the ear you should turn toward (negative = left ear, positive = right ear).
+        // Spatialize strongly into the ear to turn toward at close reference distance (~0.8m) so it's loud and clear.
         let panSign: Float = errRad < 0 ? -1.0 : 1.0
-        let lateral = panSign * min(1.0, 0.45 + Float(offRatio) * 0.55)
-        let forwardZ = -max(0.15, cos(min(absErr, Float.pi / 2.0)))
-        beaconNode.position = AVAudio3DPoint(x: lateral * 1.1, y: 0.15, z: forwardZ)
+        let lateral = panSign * min(0.85, 0.45 + Float(offRatio) * 0.40)
+        let forwardZ = -max(0.25, 0.70 * cos(min(absErr, Float.pi / 2.0)))
+        beaconNode.position = AVAudio3DPoint(x: lateral, y: 0.10, z: forwardZ)
 
         beaconOsc.setTarget(
             ToneTarget(
@@ -263,37 +290,19 @@ final class SpatialAudioEngine: NSObject {
         playChime(arrivalBuffer, position: AVAudio3DPoint(x: 0, y: 0.2, z: -1.0))
     }
 
-    /// Updates continuous 3D spatial tones and occasional staircase/drop-off chimes.
+    /// Updates continuous 3D obstacle tones and hazard chimes (never silences `beaconOsc`!).
     func process(snapshot: SpatialSnapshot, enabled: Bool) {
         guard enabled, snapshot.trackingGood else {
-            silenceContinuousTones()
+            silenceObstacleTones()
             return
         }
         if !isStarted || !engine.isRunning {
             start()
         }
 
-        let now = CACurrentMediaTime()
+        playHazardChimesIfNeeded(snapshot: snapshot)
 
-        // 1. Staircase, glass/mirror, and confirmed drop-off chimes (debounced so they never spam).
-        if snapshot.stairsState == .stairsDownAhead || snapshot.dropOff == .confirmed {
-            if now - lastStairChimeTime >= 1.65 {
-                lastStairChimeTime = now
-                playChime(stairsDownBuffer, position: AVAudio3DPoint(x: 0, y: -0.6, z: -0.9))
-            }
-        } else if snapshot.stairsState == .stairsUpAhead || snapshot.stairsState == .stairsAhead {
-            if now - lastStairChimeTime >= 2.40 {
-                lastStairChimeTime = now
-                playChime(stairsUpBuffer, position: AVAudio3DPoint(x: 0, y: 0.45, z: -1.0))
-            }
-        } else if snapshot.glassHazard != .none {
-            if now - lastGlassChimeTime >= 2.40 {
-                lastGlassChimeTime = now
-                playChime(glassBuffer, position: AVAudio3DPoint(x: 0, y: 0.1, z: -0.95))
-            }
-        }
-
-        // 2. Primary continuous tone straight ahead (low & quiet when far -> high & loud when close).
+        // Primary continuous tone straight ahead (low & quiet when far -> high & loud when close).
         let centerReading = snapshot.sectors[Sector.center.rawValue]
         updateChannel(
             oscillator: centerOsc,
@@ -304,7 +313,6 @@ final class SpatialAudioEngine: NSObject {
             stereoSpread: 1.15
         )
 
-        // 3. Subtle peripheral stereo tones for Left & Right when close (< 1.25m, or < 1.8m for person).
         let leftReading = closer(snapshot.sectors[Sector.farLeft.rawValue], snapshot.sectors[Sector.left.rawValue])
         let rightReading = closer(snapshot.sectors[Sector.right.rawValue], snapshot.sectors[Sector.farRight.rawValue])
 

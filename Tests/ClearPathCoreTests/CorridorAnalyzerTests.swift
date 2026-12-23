@@ -235,4 +235,56 @@ final class CorridorAnalyzerTests: XCTestCase {
         XCTAssertTrue(arrivedNav.hasArrived)
         XCTAssertTrue(arrivedNav.isOnHeading)
     }
+
+    func testPortraitSceneKitCameraTransformMatchesPhoneRightUpForward() {
+        // ARKit landscape-right transform for an upright portrait iPhone facing -Z:
+        // cam +X -> world -Y (down), cam +Y -> world +X (right), cam +Z -> world +Z (back)
+        let arkitTransform = simd_float4x4(columns: (
+            SIMD4<Float>(0, -1, 0, 0),
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(1.5, 1.2, -2.0, 1)
+        ))
+
+        let scnTransform = IndoorPathfinder.portraitSceneKitCameraTransform(from: arkitTransform)
+        // SceneKit portrait +X must point world +X (Right), +Y must point world +Y (Up), -Z must point world -Z (Forward)
+        let right = scnTransform * SIMD4<Float>(1, 0, 0, 0)
+        let up = scnTransform * SIMD4<Float>(0, 1, 0, 0)
+        let forward = scnTransform * SIMD4<Float>(0, 0, -1, 0)
+        XCTAssertEqual(right.x, 1, accuracy: 0.001)
+        XCTAssertEqual(up.y, 1, accuracy: 0.001)
+        XCTAssertEqual(forward.z, -1, accuracy: 0.001)
+    }
+
+    func testVerbalNavigationAnnouncesStairsAndSignificantHazardsAlongRoute() {
+        let analyzer = CorridorAnalyzer()
+        analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.25)
+        let basis = makeLevelBasis(position: SIMD3<Float>(0, 1.25, 0))
+
+        // Build descending stairs ahead
+        var stairPoints: [SIMD3<Float>] = []
+        for step in 0 ..< 6 {
+            let z = -(0.65 + Float(step) * 0.30)
+            let y = -(0.12 + Float(step) * 0.18)
+            for x in stride(from: Float(-0.35), through: Float(0.35), by: 0.1) {
+                stairPoints.append(SIMD3<Float>(x, y, z))
+            }
+        }
+        var snap = SpatialSnapshot.empty
+        for i in 1 ... 4 {
+            snap = analyzer.analyze(worldPoints: stairPoints, basis: basis, timestamp: Double(i) * 0.1)
+        }
+
+        let grid = PathfindingGrid(cellSize: 0.16, occupiedCells: [], floor: 0)
+        let pin = SavedPin(name: "Downstairs", position: SIMD3<Float>(0, 0, -4.0), floor: 0)
+        let nav = IndoorPathfinder.planRoute(
+            from: SIMD2<Float>(0, 0),
+            userForwardXZ: SIMD2<Float>(0, -1),
+            userRightXZ: SIMD2<Float>(1, 0),
+            to: pin,
+            grid: grid,
+            liveSnapshot: snap
+        )
+        XCTAssertTrue(nav.verbalInstruction.lowercased().contains("stairs going down"), "Verbal nav must announce stairs along the route")
+    }
 }

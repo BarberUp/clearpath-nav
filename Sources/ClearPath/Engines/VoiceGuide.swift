@@ -4,17 +4,31 @@ import Foundation
 import QuartzCore
 import UIKit
 
-/// Calm, debounced voice assistant that plays nicely with iOS VoiceOver
-/// and notifies the audio engine so continuous sonar ducks cleanly during speech.
+/// Calm, debounced voice assistant that plays nicely with iOS VoiceOver.
+/// Queries `synthesizer.isSpeaking` live (with an automatic timeout guardrail) so speech state
+/// can NEVER get stuck `true` and mute sonar or navigation audio.
 @MainActor
 final class VoiceGuide: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var lastAutoCueTime: TimeInterval = 0
     private var lastAutoText: String = ""
     private var lastUrgentTime: TimeInterval = 0
+    private var speechStartTime: TimeInterval = 0
+    private var expectedMaxDuration: TimeInterval = 0
 
     var onSpoken: ((String) -> Void)?
     var onSpeakingStateChanged: ((Bool) -> Void)?
+
+    /// Live speaking status backed directly by `AVSpeechSynthesizer` with a safety expiration guard.
+    var isCurrentlySpeaking: Bool {
+        if UIAccessibility.isVoiceOverRunning { return false }
+        if !synthesizer.isSpeaking { return false }
+        // Guardrail: if iOS ever fails to clear synthesizer state, auto-release after expected duration.
+        if expectedMaxDuration > 0 && (CACurrentMediaTime() - speechStartTime) > expectedMaxDuration {
+            return false
+        }
+        return true
+    }
 
     override init() {
         super.init()
@@ -30,9 +44,11 @@ final class VoiceGuide: NSObject, AVSpeechSynthesizerDelegate {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        speechStartTime = CACurrentMediaTime()
+        // Rough conservative duration estimate (~12 chars/sec + 2.5s buffer) so state can never hang.
+        expectedMaxDuration = max(3.5, Double(text.count) / 11.0 + 2.5)
         onSpeakingStateChanged?(true)
-        let utterance = makeUtterance(text, rate: rate)
-        synthesizer.speak(utterance)
+        synthesizer.speak(makeUtterance(text, rate: rate))
     }
 
     func process(snapshot: SpatialSnapshot, enabled: Bool) {
@@ -53,18 +69,11 @@ final class VoiceGuide: NSObject, AVSpeechSynthesizerDelegate {
             let sameMessage = alert.text == lastAutoText
             let minGap: TimeInterval = sameMessage ? 7.0 : 4.0
             guard now - lastAutoCueTime >= minGap else { return }
-            guard !synthesizer.isSpeaking else { return }
+            guard !isCurrentlySpeaking else { return }
 
             lastAutoCueTime = now
             lastAutoText = alert.text
-            onSpoken?(alert.text)
-
-            if UIAccessibility.isVoiceOverRunning {
-                UIAccessibility.post(notification: .announcement, argument: alert.text)
-            } else {
-                onSpeakingStateChanged?(true)
-                synthesizer.speak(makeUtterance(alert.text, rate: 0.53))
-            }
+            speakImmediately(alert.text, rate: 0.53)
         }
     }
 
@@ -72,6 +81,7 @@ final class VoiceGuide: NSObject, AVSpeechSynthesizerDelegate {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        expectedMaxDuration = 0
         onSpeakingStateChanged?(false)
     }
 
@@ -83,13 +93,17 @@ final class VoiceGuide: NSObject, AVSpeechSynthesizerDelegate {
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
+            self?.expectedMaxDuration = 0
             self?.onSpeakingStateChanged?(false)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.onSpeakingStateChanged?(false)
+            if !synthesizer.isSpeaking {
+                self?.expectedMaxDuration = 0
+                self?.onSpeakingStateChanged?(false)
+            }
         }
     }
 

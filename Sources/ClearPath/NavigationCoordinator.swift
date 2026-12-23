@@ -45,7 +45,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     var onSnapshot: ((SpatialSnapshot) -> Void)?
     var onMapSnapshot: ((MapRenderSnapshot) -> Void)?
     var onMeshDelta: (([LiDARMeshChunk], [UUID]) -> Void)?
-    var onUserPose3D: ((SIMD3<Float>, SIMD3<Float>) -> Void)?
+    var onLiveCameraTransform: ((simd_float4x4) -> Void)?
     var onInterruptionChanged: ((Bool) -> Void)?
 
     func setLiveMeshStreaming(_ enabled: Bool) {
@@ -184,6 +184,11 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        // Stream 60 FPS 6-DOF phone camera transform into Live 3D Phone POV before throttling depth math!
+        if streamLiveMeshChunks {
+            onLiveCameraTransform?(frame.camera.transform)
+        }
+
         // Fulfill any pending Gemini snapshot request immediately (even before throttling).
         if let capture = pendingCapture {
             pendingCapture = nil
@@ -200,10 +205,6 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
 
         latestCameraY = basis.position.y
         latestBasis = basis
-
-        if streamLiveMeshChunks {
-            onUserPose3D?(basis.position, basis.horizontalForward)
-        }
 
         let trackingGood: Bool
         if case .normal = frame.camera.trackingState {
@@ -495,10 +496,10 @@ final class NavigationCoordinator: ObservableObject {
                 self.live3DController.applyChunkUpdates(updated: updated, removed: removed)
             }
         }
-        processor.onUserPose3D = { [weak self] pos, forward in
+        processor.onLiveCameraTransform = { [weak self] camTransform in
             Task { @MainActor [weak self] in
                 guard let self, self.isShowing3DMeshViewer else { return }
-                self.live3DController.updateUserPose(position: pos, forward: forward)
+                self.live3DController.updateLivePhoneCamera(camTransform)
             }
         }
         processor.onInterruptionChanged = { [weak self] interrupted in
@@ -524,7 +525,7 @@ final class NavigationCoordinator: ObservableObject {
             guard let self else { return }
             self.isVoiceSpeaking = speaking
             if speaking {
-                self.audioEngine.silenceContinuousTones()
+                self.audioEngine.silenceObstacleTones()
             }
         }
         isHeadphonesConnected = audioEngine.isHeadphonesConnected
@@ -826,19 +827,10 @@ final class NavigationCoordinator: ObservableObject {
 
         let anchors = session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
         let chunks = anchors.compactMap { LiDARMeshChunk.extract(from: $0) }
-        let userPos: SIMD3<Float>
-        let userFwd: SIMD3<Float>
-        if let transform = session.currentFrame?.camera.transform,
-           let basis = CorridorAnalyzer.cameraBasis(from: transform) {
-            userPos = basis.position
-            userFwd = basis.horizontalForward
-        } else {
-            userPos = SIMD3<Float>(snapshot.userPositionXZ.x, 1.2, snapshot.userPositionXZ.y)
-            userFwd = SIMD3<Float>(snapshot.userForwardXZ.x, 0, snapshot.userForwardXZ.y)
-        }
+        let camTransform = session.currentFrame?.camera.transform ?? matrix_identity_float4x4
 
         live3DController.isLiveUpdating = true
-        live3DController.seedInitialChunks(chunks, userPos: userPos, userForward: userFwd, pins: savedPins)
+        live3DController.seedInitialChunks(chunks, arkitCameraTransform: camTransform, pins: savedPins)
         processor.setLiveMeshStreaming(true)
         isShowing3DMeshViewer = true
     }
@@ -880,13 +872,12 @@ final class NavigationCoordinator: ObservableObject {
             userForwardXZ: snapshot.userForwardXZ,
             userRightXZ: snapshot.userRightXZ,
             to: pin,
-            grid: grid
+            grid: grid,
+            liveSnapshot: snapshot
         )
         activeNavigation = state
-        if feedbackMode.sonarEnabled || navigationAudioMode == .tonalBeacon {
-            audioEngine.start()
-        }
-        voiceGuide.speakImmediately("Navigating to \(pin.name), \(navigationAudioMode.displayName). Swipe left or right to switch mode.")
+        audioEngine.start()
+        voiceGuide.speakImmediately("Navigating to \(pin.name), \(navigationAudioMode.displayName).")
     }
 
     func stopNavigation() {
@@ -921,7 +912,7 @@ final class NavigationCoordinator: ObservableObject {
             return
         }
 
-        // Update live A* pin navigation (~4 Hz re-plan, smooth real-time heading every frame).
+        // Update live A* pin navigation (~4 Hz re-plan, smooth 16 Hz heading every frame).
         if let dest = destinationPin, newSnapshot.trackingGood {
             let now = newSnapshot.timestamp
             if activeNavigation == nil || now - lastNavPlanTime >= 0.25 {
@@ -932,7 +923,8 @@ final class NavigationCoordinator: ObservableObject {
                     userForwardXZ: newSnapshot.userForwardXZ,
                     userRightXZ: newSnapshot.userRightXZ,
                     to: dest,
-                    grid: grid
+                    grid: grid,
+                    liveSnapshot: newSnapshot
                 )
                 activeNavigation = updated
                 if updated.hasArrived {
@@ -944,7 +936,6 @@ final class NavigationCoordinator: ObservableObject {
                     voiceGuide.speakImmediately("You have arrived at \(dest.name).")
                 }
             } else if let current = activeNavigation {
-                // Recompute instantaneous heading error every frame (~16 Hz) for zero-lag stereo beacon feedback!
                 let err = IndoorPathfinder.signedHeadingError(
                     from: newSnapshot.userPositionXZ,
                     to: current.nextWaypoint,
@@ -993,27 +984,44 @@ final class NavigationCoordinator: ObservableObject {
             statusBanner = "\(feedbackMode.displayName) · \(routeText)\(aiBadge)"
         }
 
-        // Audio routing: when actively navigating in Tonal Beacon mode, let the pure off-heading stereo beacon
-        // be clean and unmistakable (still keeping urgent obstacle/stairs warnings active).
+        // Always use live `voiceGuide.isCurrentlySpeaking` so audio can NEVER get stuck muted!
+        let speakingNow = voiceGuide.isCurrentlySpeaking
+
         if let nav = activeNavigation {
-            let centerHardness = newSnapshot.sectors[Sector.center.rawValue].hardness
+            let center = newSnapshot.sectors[Sector.center.rawValue]
             if navigationAudioMode == .tonalBeacon {
-                audioEngine.process(snapshot: newSnapshot, enabled: false)
+                // Pure tonal navigation beacon: silent on heading, louder off heading in stereo ear,
+                // while STILL preserving stair/drop-off/glass chimes and urgent close-wall warnings!
+                audioEngine.silenceObstacleTones()
+                audioEngine.playHazardChimesIfNeeded(snapshot: newSnapshot)
                 audioEngine.updateNavigationBeacon(
                     state: nav,
-                    environmentHardness: centerHardness,
-                    enabled: !isVoiceSpeaking
+                    environmentHardness: center.hardness,
+                    enabled: !speakingNow
                 )
+                // Speak only critical safety hazards (stairs, drop-off, step, imminent wall stop) during tonal nav.
+                if newSnapshot.stairsState != .none
+                    || newSnapshot.dropOff == .confirmed
+                    || newSnapshot.stepUpDetected
+                    || newSnapshot.glassHazard != .none
+                    || center.proximity == .stop {
+                    voiceGuide.process(snapshot: newSnapshot, enabled: true)
+                }
             } else {
-                // Verbal navigation mode: keep normal background sonar (if enabled) + calm spoken turn cues.
+                // Verbal navigation: turn-by-turn + significant objects along the route (stairs, steps, walls, obstacles).
                 audioEngine.updateNavigationBeacon(state: nil, environmentHardness: .unknown, enabled: false)
-                let sonarActive = feedbackMode.sonarEnabled && !isVoiceSpeaking
+                let sonarActive = feedbackMode.sonarEnabled && !speakingNow
                 audioEngine.process(snapshot: newSnapshot, enabled: sonarActive)
 
                 let now = newSnapshot.timestamp
                 let cueChanged = nav.verbalInstruction != lastVerbalNavCue
-                let gap: TimeInterval = cueChanged ? 2.4 : 4.8
-                if !isVoiceSpeaking && now - lastVerbalNavTime >= gap {
+                let isUrgentHazard = newSnapshot.stairsState != .none
+                    || newSnapshot.dropOff == .confirmed
+                    || newSnapshot.stepUpDetected
+                    || center.proximity == .stop
+                let gap: TimeInterval = isUrgentHazard ? 1.8 : (cueChanged ? 2.4 : 4.2)
+
+                if !speakingNow && (lastVerbalNavTime == 0 || now - lastVerbalNavTime >= gap) {
                     lastVerbalNavTime = now
                     lastVerbalNavCue = nav.verbalInstruction
                     voiceGuide.speakImmediately(nav.verbalInstruction)
@@ -1022,7 +1030,7 @@ final class NavigationCoordinator: ObservableObject {
             hapticEngine.process(snapshot: newSnapshot, enabled: feedbackMode.hapticsEnabled)
         } else {
             audioEngine.updateNavigationBeacon(state: nil, environmentHardness: .unknown, enabled: false)
-            let sonarActive = feedbackMode.sonarEnabled && !isVoiceSpeaking
+            let sonarActive = feedbackMode.sonarEnabled && !speakingNow
             audioEngine.process(snapshot: newSnapshot, enabled: sonarActive)
             hapticEngine.process(snapshot: newSnapshot, enabled: feedbackMode.hapticsEnabled)
             voiceGuide.process(snapshot: newSnapshot, enabled: feedbackMode.voiceEnabled)

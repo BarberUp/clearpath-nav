@@ -108,15 +108,29 @@ struct LiDARMeshChunk: Sendable {
     }
 }
 
-/// Manages the live incremental SceneKit 3D LiDAR mesh scene, user pose beacon, dropped pins,
-/// and smooth 1-finger orbit / 2-finger pan / pinch zoom camera controller.
+enum MeshCameraMode: String, CaseIterable {
+    case phonePOV // Exact 1-to-1 live 6-DOF iPhone camera simulation
+    case freeOrbit // Zero-roll turntable 1-finger orbit + 2-finger pan + pinch zoom
+}
+
+/// Manages the live incremental SceneKit 3D LiDAR mesh scene, 1-to-1 Phone POV camera simulation,
+/// and zero-roll / zero-geometric-phase Free Orbit controls.
 @MainActor
 final class Live3DMeshController: ObservableObject {
     let scene = SCNScene()
     let cameraNode = SCNNode()
 
     @Published var isLiveUpdating: Bool = true
-    @Published var isFollowingUser: Bool = true
+    @Published var cameraMode: MeshCameraMode = .phonePOV {
+        didSet {
+            userBeaconNode.isHidden = (cameraMode == .phonePOV)
+            if cameraMode == .phonePOV {
+                applyPhonePOVTransform()
+            } else {
+                snapOrbitFromCurrentPhonePose()
+            }
+        }
+    }
     @Published var isWireframe: Bool = false {
         didSet {
             sharedMaterial.fillMode = isWireframe ? .lines : .fill
@@ -134,13 +148,16 @@ final class Live3DMeshController: ObservableObject {
     private var chunkData: [UUID: LiDARMeshChunk] = [:]
     private var pinNodes: [UUID: SCNNode] = [:]
 
-    // Custom mobile 3D camera rig state
-    private var target = SIMD3<Float>(0, 0.6, 0)
-    private var yaw: Float = 0.0
-    private var pitch: Float = -0.58 // ~33° elevated 3/4 view
-    private var distance: Float = 3.8
+    // Live 6-DOF phone camera transform (ARKit landscape-right)
+    private var latestARKitCameraTransform: simd_float4x4 = matrix_identity_float4x4
     private var latestUserPos = SIMD3<Float>(0, 1.1, 0)
     private var latestUserForward = SIMD3<Float>(0, 0, -1)
+
+    // Zero-roll turntable camera state (pure yaw around world +Y, pitch around local +X -> zero holonomy!)
+    private var target = SIMD3<Float>(0, 0.7, 0)
+    private var yaw: Float = 0.0
+    private var pitch: Float = -0.52
+    private var distance: Float = 3.4
 
     init() {
         setupScene()
@@ -154,53 +171,55 @@ final class Live3DMeshController: ObservableObject {
         scene.rootNode.addChildNode(meshRootNode)
         scene.rootNode.addChildNode(pinsRootNode)
 
-        // Glowing user sphere + directional forward cone
+        // User marker (shown in Free Orbit, hidden in Phone POV so it doesn't sit inside your eye)
         let sphere = SCNSphere(radius: 0.13)
         sphere.firstMaterial?.diffuse.contents = UIColor.white
         sphere.firstMaterial?.emission.contents = UIColor.cyan
-        let sphereNode = SCNNode(geometry: sphere)
-        userBeaconNode.addChildNode(sphereNode)
+        userBeaconNode.addChildNode(SCNNode(geometry: sphere))
 
-        let cone = SCNCone(topRadius: 0.0, bottomRadius: 0.09, height: 0.28)
+        let cone = SCNCone(topRadius: 0.0, bottomRadius: 0.08, height: 0.26)
         cone.firstMaterial?.diffuse.contents = UIColor.cyan
         cone.firstMaterial?.emission.contents = UIColor.cyan.withAlphaComponent(0.6)
         let coneNode = SCNNode(geometry: cone)
-        coneNode.eulerAngles = SCNVector3(-Float.pi / 2, 0, 0) // Point along -Z
-        coneNode.position = SCNVector3(0, 0, -0.22)
+        coneNode.eulerAngles = SCNVector3(-Float.pi / 2, 0, 0)
+        coneNode.position = SCNVector3(0, 0, -0.20)
         userBeaconNode.addChildNode(coneNode)
+        userBeaconNode.isHidden = true
         scene.rootNode.addChildNode(userBeaconNode)
 
-        // Ambient + directional key lighting
         let ambient = SCNNode()
         ambient.light = SCNLight()
         ambient.light?.type = .ambient
-        ambient.light?.intensity = 800
+        ambient.light?.intensity = 820
         scene.rootNode.addChildNode(ambient)
 
         let keyLight = SCNNode()
         keyLight.light = SCNLight()
         keyLight.light?.type = .directional
-        keyLight.light?.intensity = 860
+        keyLight.light?.intensity = 840
         keyLight.eulerAngles = SCNVector3(-Float.pi / 3, Float.pi / 4, 0)
         scene.rootNode.addChildNode(keyLight)
 
+        // Match iPhone 13 Pro wide camera portrait vertical FOV (~62°) for true 1-to-1 Phone POV simulation.
         cameraNode.camera = SCNCamera()
+        cameraNode.camera?.fieldOfView = 62.0
         cameraNode.camera?.zNear = 0.05
         cameraNode.camera?.zFar = 80.0
         scene.rootNode.addChildNode(cameraNode)
-        applyCameraTransform()
     }
 
-    func seedInitialChunks(_ chunks: [LiDARMeshChunk], userPos: SIMD3<Float>, userForward: SIMD3<Float>, pins: [SavedPin]) {
+    func seedInitialChunks(
+        _ chunks: [LiDARMeshChunk],
+        arkitCameraTransform: simd_float4x4,
+        pins: [SavedPin]
+    ) {
         clearMesh()
-        latestUserPos = userPos
-        latestUserForward = userForward
-        target = SIMD3<Float>(userPos.x, userPos.y - 0.35, userPos.z)
-        yaw = atan2(-userForward.x, -userForward.z)
+        latestARKitCameraTransform = arkitCameraTransform
+        cameraMode = .phonePOV
+        userBeaconNode.isHidden = true
         applyChunkUpdates(updated: chunks, removed: [])
-        updateUserPose(position: userPos, forward: userForward)
+        updateLivePhoneCamera(arkitCameraTransform)
         syncPins(pins)
-        applyCameraTransform()
     }
 
     func clearMesh() {
@@ -213,7 +232,6 @@ final class Live3DMeshController: ObservableObject {
         chunkCount = 0
     }
 
-    /// Incrementally updates only the ARMeshAnchor chunks that changed—keeps 60 FPS live 3D scanning smooth!
     func applyChunkUpdates(updated: [LiDARMeshChunk], removed: [UUID]) {
         guard isLiveUpdating else { return }
 
@@ -238,24 +256,24 @@ final class Live3DMeshController: ObservableObject {
         totalTriangles = chunkData.values.reduce(0) { $0 + $1.triangleCount }
     }
 
-    func updateUserPose(position: SIMD3<Float>, forward: SIMD3<Float>) {
-        latestUserPos = position
-        latestUserForward = forward
-
-        userBeaconNode.position = SCNVector3(position.x, position.y, position.z)
-        let headingAngle = atan2(forward.x, forward.z)
-        userBeaconNode.eulerAngles = SCNVector3(0, headingAngle + .pi, 0)
-
-        if isFollowingUser {
-            let desiredTarget = SIMD3<Float>(position.x, position.y - 0.35, position.z)
-            target = target * 0.84 + desiredTarget * 0.16
-            let desiredYaw = atan2(-forward.x, -forward.z)
-            var diff = desiredYaw - yaw
-            while diff > .pi { diff -= 2 * .pi }
-            while diff < -.pi { diff += 2 * .pi }
-            yaw += diff * 0.10
-            applyCameraTransform()
+    /// Updates the live 6-DOF iPhone camera transform every ARFrame so `Phone POV` matches reality 1-to-1!
+    func updateLivePhoneCamera(_ arkitTransform: simd_float4x4) {
+        latestARKitCameraTransform = arkitTransform
+        if let basis = CorridorAnalyzer.cameraBasis(from: arkitTransform) {
+            latestUserPos = basis.position
+            latestUserForward = basis.horizontalForward
+            userBeaconNode.position = SCNVector3(basis.position.x, basis.position.y, basis.position.z)
+            let headingAngle = atan2(basis.horizontalForward.x, basis.horizontalForward.z)
+            userBeaconNode.eulerAngles = SCNVector3(0, headingAngle + .pi, 0)
         }
+
+        if cameraMode == .phonePOV {
+            applyPhonePOVTransform()
+        }
+    }
+
+    private func applyPhonePOVTransform() {
+        cameraNode.simdTransform = IndoorPathfinder.portraitSceneKitCameraTransform(from: latestARKitCameraTransform)
     }
 
     func syncPins(_ pins: [SavedPin]) {
@@ -286,50 +304,66 @@ final class Live3DMeshController: ObservableObject {
         }
     }
 
-    // MARK: - Touch Gestures (1-Finger Orbit, 2-Finger Pan, Pinch Zoom, Double-Tap Recenter)
+    // MARK: - Zero-Roll / Zero-Holonomy Free Orbit Gestures
 
+    private func ensureOrbitMode() {
+        if cameraMode != .freeOrbit {
+            cameraMode = .freeOrbit
+        }
+    }
+
+    private func snapOrbitFromCurrentPhonePose() {
+        target = SIMD3<Float>(latestUserPos.x, latestUserPos.y - 0.35, latestUserPos.z) + latestUserForward * 1.2
+        yaw = atan2(-latestUserForward.x, -latestUserForward.z)
+        pitch = -0.45
+        distance = 3.2
+        applyOrbitTransform()
+    }
+
+    /// Pure world-vertical azimuth (dx) + pure local-horizontal pitch (dy): zero roll drift / zero geometric phase!
     func handleOrbit(dx: Float, dy: Float) {
-        if isFollowingUser { isFollowingUser = false }
+        ensureOrbitMode()
         yaw -= dx * 0.0085
-        pitch = max(-1.42, min(0.35, pitch - dy * 0.0075))
-        applyCameraTransform()
+        pitch = max(-1.53, min(1.45, pitch - dy * 0.0075))
+        applyOrbitTransform()
     }
 
     func handlePan(dx: Float, dy: Float) {
-        if isFollowingUser { isFollowingUser = false }
-        let t = cameraNode.simdWorldTransform
-        let camRight = SIMD3<Float>(t.columns.0.x, t.columns.0.y, t.columns.0.z)
-        let camUp = SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z)
+        ensureOrbitMode()
+        let q = orbitOrientation()
+        let camRight = q.act(SIMD3<Float>(1, 0, 0))
+        let camUp = q.act(SIMD3<Float>(0, 1, 0))
         let scale = max(0.0014, distance * 0.0021)
         target -= camRight * dx * scale
         target += camUp * dy * scale
-        applyCameraTransform()
+        applyOrbitTransform()
     }
 
     func handlePinch(scaleDelta: Float) {
+        ensureOrbitMode()
         guard scaleDelta > 0.01 else { return }
-        distance = max(0.65, min(26.0, distance / scaleDelta))
-        applyCameraTransform()
+        distance = max(0.55, min(28.0, distance / scaleDelta))
+        applyOrbitTransform()
     }
 
-    func recenterOnUser() {
-        target = SIMD3<Float>(latestUserPos.x, latestUserPos.y - 0.35, latestUserPos.z)
-        yaw = atan2(-latestUserForward.x, -latestUserForward.z)
-        pitch = -0.58
-        distance = 3.6
-        applyCameraTransform()
+    func handleDoubleTap() {
+        if cameraMode == .freeOrbit {
+            snapOrbitFromCurrentPhonePose()
+        }
     }
 
-    func applyCameraTransform() {
-        let cosP = cos(pitch)
-        let offset = SIMD3<Float>(
-            sin(yaw) * cosP * distance,
-            -sin(pitch) * distance,
-            cos(yaw) * cosP * distance
-        )
-        let camPos = target + offset
-        cameraNode.position = SCNVector3(camPos.x, camPos.y, camPos.z)
-        cameraNode.look(at: SCNVector3(target.x, target.y, target.z))
+    private func orbitOrientation() -> simd_quatf {
+        let qYaw = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        let qPitch = simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
+        return qYaw * qPitch
+    }
+
+    private func applyOrbitTransform() {
+        let q = orbitOrientation()
+        // Camera sits at +Z * distance in its rotated frame, looking directly at `target` along -Z with zero roll.
+        let camPos = target + q.act(SIMD3<Float>(0, 0, distance))
+        cameraNode.simdPosition = camPos
+        cameraNode.simdOrientation = q
     }
 
     func exportOBJFile() -> URL? {
@@ -399,8 +433,9 @@ final class Live3DMeshController: ObservableObject {
     }
 }
 
-/// Interactive real-time 3D LiDAR viewer sheet with 1-finger orbit, 2-finger pan, pinch zoom,
-/// live walk-through building, Follow-Me mode, wireframe toggle, and `.obj` export.
+/// Interactive live 3D LiDAR viewer with:
+/// - `Phone POV` (default): true 1-to-1 live 6-DOF simulation of the phone's orientation so you can judge scan quality as you walk.
+/// - `Free Orbit`: zero-roll turntable 1-finger orbit + 2-finger pan + pinch zoom.
 struct LiDARMeshViewerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var controller: Live3DMeshController
@@ -429,11 +464,12 @@ struct LiDARMeshViewerSheet: View {
                     .padding(.bottom, 120)
                 }
 
-                // Floating controls & color legend
                 VStack(spacing: 8) {
-                    Text("1-finger: Orbit · 2-finger: Pan · Pinch: Zoom · Double-tap: Recenter")
+                    Text(controller.cameraMode == .phonePOV
+                         ? "Live 1:1 Phone Camera View · Touch to Orbit"
+                         : "1-finger: Orbit (level) · 2-finger: Pan · Pinch: Zoom")
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(.white.opacity(0.82))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 4)
                         .background(.ultraThinMaterial, in: Capsule())
@@ -455,6 +491,18 @@ struct LiDARMeshViewerSheet: View {
 
                     HStack(spacing: 8) {
                         Button {
+                            controller.cameraMode = (controller.cameraMode == .phonePOV) ? .freeOrbit : .phonePOV
+                        } label: {
+                            Label(controller.cameraMode == .phonePOV ? "Phone POV" : "Free Orbit",
+                                  systemImage: controller.cameraMode == .phonePOV ? "iphone.radiowaves.left.and.right" : "rotate.3d")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(controller.cameraMode == .phonePOV ? Color.cyan : Color.white.opacity(0.18), in: Capsule())
+                                .foregroundStyle(controller.cameraMode == .phonePOV ? .black : .white)
+                        }
+
+                        Button {
                             controller.isLiveUpdating.toggle()
                         } label: {
                             Label(controller.isLiveUpdating ? "Live" : "Frozen",
@@ -464,20 +512,6 @@ struct LiDARMeshViewerSheet: View {
                                 .padding(.vertical, 8)
                                 .background(controller.isLiveUpdating ? Color.green.opacity(0.85) : Color.white.opacity(0.18), in: Capsule())
                                 .foregroundStyle(controller.isLiveUpdating ? .black : .white)
-                        }
-
-                        Button {
-                            controller.isFollowingUser.toggle()
-                            if controller.isFollowingUser {
-                                controller.recenterOnUser()
-                            }
-                        } label: {
-                            Label("Follow", systemImage: controller.isFollowingUser ? "location.fill" : "location")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(controller.isFollowingUser ? Color.cyan : Color.white.opacity(0.16), in: Capsule())
-                                .foregroundStyle(controller.isFollowingUser ? .black : .white)
                         }
 
                         Button {
@@ -518,7 +552,7 @@ struct LiDARMeshViewerSheet: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
             }
-            .navigationTitle("Live 3D LiDAR (\(controller.totalTriangles.formatted()) tris)")
+            .navigationTitle("3D LiDAR (\(controller.totalTriangles.formatted()) tris)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -552,7 +586,7 @@ private struct SceneKitLiveMeshView: UIViewRepresentable {
         view.scene = controller.scene
         view.pointOfView = controller.cameraNode
         view.backgroundColor = UIColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 1.0)
-        view.allowsCameraControl = false // Custom 1-finger orbit + 2-finger pan + pinch zoom!
+        view.allowsCameraControl = false
         view.autoenablesDefaultLighting = false
         view.antialiasingMode = .multisampling4X
 
@@ -581,9 +615,7 @@ private struct SceneKitLiveMeshView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: SCNView, context: Context) {
-        // SceneKit updates directly from `controller.scene` at 60 FPS.
-    }
+    func updateUIView(_ uiView: SCNView, context: Context) {}
 
     final class GestureCoordinator: NSObject, UIGestureRecognizerDelegate {
         private let controller: Live3DMeshController
@@ -646,7 +678,7 @@ private struct SceneKitLiveMeshView: UIViewRepresentable {
 
         @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
             Task { @MainActor [weak self] in
-                self?.controller.recenterOnUser()
+                self?.controller.handleDoubleTap()
             }
         }
 
@@ -654,7 +686,6 @@ private struct SceneKitLiveMeshView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // Allow simultaneous 2-finger pan + pinch zoom cleanly.
             let isPinchA = gestureRecognizer is UIPinchGestureRecognizer
             let isPinchB = otherGestureRecognizer is UIPinchGestureRecognizer
             if isPinchA || isPinchB {

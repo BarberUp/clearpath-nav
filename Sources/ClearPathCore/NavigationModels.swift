@@ -114,8 +114,41 @@ public enum SurfaceHardness: String, Codable, CaseIterable, Identifiable, Sendab
 
 public enum StairsState: Equatable, Sendable {
     case none
+    case stairsAhead
     case stairsUpAhead
     case stairsDownAhead
+}
+
+public enum GlassHazard: Equatable, Sendable {
+    case none
+    case windowOrGlass
+    case mirror
+}
+
+public struct VisualHazardHints: Sendable {
+    public let seesStairs: Bool
+    public let stairsConfidence: Float
+    public let seesMirror: Bool
+    public let seesGlassOrWindow: Bool
+
+    public static let none = VisualHazardHints(
+        seesStairs: false,
+        stairsConfidence: 0,
+        seesMirror: false,
+        seesGlassOrWindow: false
+    )
+
+    public init(
+        seesStairs: Bool,
+        stairsConfidence: Float,
+        seesMirror: Bool,
+        seesGlassOrWindow: Bool
+    ) {
+        self.seesStairs = seesStairs
+        self.stairsConfidence = stairsConfidence
+        self.seesMirror = seesMirror
+        self.seesGlassOrWindow = seesGlassOrWindow
+    }
 }
 
 public struct ObjectIdentity: Sendable, Equatable {
@@ -369,6 +402,7 @@ public struct SpatialSnapshot: Sendable {
     /// Discrete floor index (~2.4m per story) so upstairs and downstairs maps stay separated.
     public let floorLevel: Int
     public let stairsState: StairsState
+    public let glassHazard: GlassHazard
     public let sectors: [SectorReading]
     public let centerDistanceMeters: Float
     public let nearestDistanceMeters: Float
@@ -397,6 +431,7 @@ public struct SpatialSnapshot: Sendable {
         relativeAltitudeMeters: 0,
         floorLevel: 0,
         stairsState: .none,
+        glassHazard: .none,
         sectors: Sector.allCases.map {
             SectorReading(
                 sector: $0,

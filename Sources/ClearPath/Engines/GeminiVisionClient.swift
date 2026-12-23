@@ -503,6 +503,7 @@ final class GeminiVisionClient {
     private func stairsText(_ state: StairsState) -> String {
         switch state {
         case .none: return "none"
+        case .stairsAhead: return "stairs ahead"
         case .stairsUpAhead: return "stairs going UP ahead"
         case .stairsDownAhead: return "stairs going DOWN ahead"
         }

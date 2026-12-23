@@ -177,4 +177,25 @@ final class CorridorAnalyzerTests: XCTestCase {
         XCTAssertEqual(recalled?.name, "blue loveseat")
         XCTAssertEqual(recalled?.isUserCorrected, true)
     }
+
+    func testOnDeviceMirrorGlassAndVisionStairsFusion() {
+        let analyzer = CorridorAnalyzer()
+        analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.25)
+        let basis = makeLevelBasis(position: SIMD3<Float>(0, 1.25, 0))
+
+        // Mirror detected via on-device Vision hints -> confirms after 3 frames.
+        let mirrorHint = VisualHazardHints(seesStairs: false, stairsConfidence: 0, seesMirror: true, seesGlassOrWindow: false)
+        var snap = SpatialSnapshot.empty
+        for i in 1 ... 3 {
+            snap = analyzer.analyze(worldPoints: [], basis: basis, timestamp: Double(i) * 0.1, visualHazards: mirrorHint)
+        }
+        XCTAssertEqual(snap.glassHazard, .mirror)
+
+        // Vision sees stairs ahead from farther away (before LiDAR sees slope) -> confirms .stairsAhead.
+        let stairsHint = VisualHazardHints(seesStairs: true, stairsConfidence: 0.55, seesMirror: false, seesGlassOrWindow: false)
+        for i in 4 ... 6 {
+            snap = analyzer.analyze(worldPoints: [], basis: basis, timestamp: Double(i) * 0.1, visualHazards: stairsHint)
+        }
+        XCTAssertEqual(snap.stairsState, .stairsAhead)
+    }
 }

@@ -123,6 +123,14 @@ struct ContentView: View {
                 lastRuntimeError: coordinator.lastGeminiError
             )
         }
+        .sheet(item: $coordinator.activeMeshSnapshot) { meshSnap in
+            LiDARMeshViewerSheet(
+                meshSnapshot: meshSnap,
+                onRefresh: {
+                    coordinator.captureLiDARMeshSnapshot()
+                }
+            )
+        }
         .sheet(isPresented: $showGuideSheet) {
             EyesClosedGuideSheet(
                 onPreviewTone: { hardness, azimuth in
@@ -175,6 +183,18 @@ struct ContentView: View {
                 Label("STAIRS UP", systemImage: "figure.stairs")
                     .font(.title3.weight(.heavy))
                     .foregroundStyle(.mint)
+            } else if coordinator.snapshot.stairsState == .stairsAhead {
+                Label("STAIRS AHEAD", systemImage: "figure.stairs")
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.mint)
+            } else if coordinator.snapshot.glassHazard == .mirror {
+                Label("MIRROR AHEAD", systemImage: "rectangle.portrait.on.rectangle.portrait")
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.cyan)
+            } else if coordinator.snapshot.glassHazard == .windowOrGlass {
+                Label("GLASS / WINDOW", systemImage: "window.vertical.closed")
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.cyan)
             } else if coordinator.snapshot.dropOff == .confirmed {
                 Text("DROP-OFF")
                     .font(.title2.weight(.heavy))
@@ -314,6 +334,18 @@ struct ContentView: View {
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.white)
             }
+
+            Button {
+                coordinator.openLiDARMeshViewer()
+            } label: {
+                Image(systemName: "cube.transparent.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.white)
+            }
+            .accessibilityLabel("View 3D LiDAR model")
 
             Button {
                 showGeminiSettings = true

@@ -52,6 +52,12 @@ public enum CueFormatter {
             parts.append("Stairs going down ahead.")
         } else if snapshot.stairsState == .stairsUpAhead {
             parts.append("Stairs going up ahead.")
+        } else if snapshot.stairsState == .stairsAhead {
+            parts.append("Stairs ahead.")
+        } else if snapshot.glassHazard == .mirror {
+            parts.append("Mirror directly ahead.")
+        } else if snapshot.glassHazard == .windowOrGlass {
+            parts.append("Glass or window ahead.")
         } else if snapshot.dropOff == .confirmed {
             parts.append("Warning, drop-off directly ahead.")
         } else if snapshot.stepUpDetected {
@@ -99,6 +105,15 @@ public enum CueFormatter {
         }
         if snapshot.stairsState == .stairsUpAhead {
             return ("Stairs going up ahead.", false)
+        }
+        if snapshot.stairsState == .stairsAhead {
+            return ("Stairs ahead.", false)
+        }
+        if snapshot.glassHazard == .mirror {
+            return ("Mirror ahead.", false)
+        }
+        if snapshot.glassHazard == .windowOrGlass {
+            return ("Glass ahead.", false)
         }
         if snapshot.dropOff == .confirmed {
             return ("Careful, drop-off ahead.", true)

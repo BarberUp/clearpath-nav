@@ -183,7 +183,12 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             timestamp: timestamp
         )
 
-        let points = extractWorldPoints(
+        let visualHazards = visionRecognizer.detectVisualHazardsIfNeeded(
+            capturedImage: frame.capturedImage,
+            timestamp: timestamp
+        )
+
+        let (points, centerLowConfRatio) = extractWorldPoints(
             depthData: depthData,
             capturedImage: frame.capturedImage,
             intrinsics: frame.camera.intrinsics,
@@ -207,6 +212,8 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
                 return self.visionRecognizer.lookupIdentity(near: pt, meshKind: meshKind, timestamp: timestamp)
             },
             detectedPeople: detectedPeople,
+            visualHazards: visualHazards,
+            centerLowConfidenceRatio: centerLowConfRatio,
             trackingGood: trackingGood
         )
 
@@ -289,7 +296,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         capturedImage: CVPixelBuffer,
         intrinsics: simd_float3x3,
         cameraTransform: simd_float4x4
-    ) -> [SIMD3<Float>] {
+    ) -> (points: [SIMD3<Float>], centerLowConfidenceRatio: Float) {
         let depthMap = depthData.depthMap
         let confidenceMap = depthData.confidenceMap
 
@@ -310,7 +317,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             }
         }
 
-        guard let depthBase = CVPixelBufferGetBaseAddress(depthMap) else { return [] }
+        guard let depthBase = CVPixelBufferGetBaseAddress(depthMap) else { return ([], 0) }
         let depthBytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
 
         let confBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
@@ -320,16 +327,31 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         var worldPoints: [SIMD3<Float>] = []
         worldPoints.reserveCapacity((depthWidth / step + 1) * (depthHeight / step + 1))
 
+        // Track low-confidence dropout ratio in the center 40% patch (signature of clear glass & mirrors).
+        let centerUStart = depthWidth * 3 / 10
+        let centerUEnd = depthWidth * 7 / 10
+        let centerVStart = depthHeight * 3 / 10
+        let centerVEnd = depthHeight * 7 / 10
+        var centerTotal = 0
+        var centerLowConf = 0
+
         for dv in stride(from: 0, to: depthHeight, by: step) {
             let depthRow = depthBase.advanced(by: dv * depthBytesPerRow).assumingMemoryBound(to: Float32.self)
             let confRow = confBase?.advanced(by: dv * confBytesPerRow).assumingMemoryBound(to: UInt8.self)
 
             for du in stride(from: 0, to: depthWidth, by: step) {
+                let inCenter = (du >= centerUStart && du <= centerUEnd && dv >= centerVStart && dv <= centerVEnd)
+                if inCenter { centerTotal += 1 }
+
                 if let cRow = confRow, Int(cRow[du]) == ARConfidenceLevel.low.rawValue {
+                    if inCenter { centerLowConf += 1 }
                     continue
                 }
                 let depth = depthRow[du]
-                guard depth.isFinite, depth >= 0.25, depth <= 4.5 else { continue }
+                guard depth.isFinite, depth >= 0.25, depth <= 4.5 else {
+                    if inCenter && !depth.isFinite { centerLowConf += 1 }
+                    continue
+                }
 
                 let worldPt = CorridorAnalyzer.unprojectDepthPixel(
                     du: du,
@@ -346,7 +368,8 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
             }
         }
 
-        return worldPoints
+        let ratio: Float = centerTotal > 0 ? Float(centerLowConf) / Float(centerTotal) : 0
+        return (worldPoints, ratio)
     }
 }
 
@@ -360,6 +383,7 @@ final class NavigationCoordinator: ObservableObject {
     @Published var feedbackMode: FeedbackMode = .sonarOnly
     @Published var isHeadingUpMap: Bool = true
     @Published var pendingCorrection: PendingObjectCorrection?
+    @Published var activeMeshSnapshot: LiDARMeshSnapshot?
     @Published private(set) var isQueryingGemini: Bool = false
     @Published private(set) var geminiConfigured: Bool = false
     @Published private(set) var lastGeminiError: String = ""
@@ -727,6 +751,27 @@ final class NavigationCoordinator: ObservableObject {
         voiceGuide.speakImmediately("Learned \(trimmed), \(hardness.displayName.lowercased()).")
     }
 
+    func captureLiDARMeshSnapshot() -> LiDARMeshSnapshot {
+        let anchors = session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+        let userPos: SIMD3<Float>
+        let userFwd: SIMD3<Float>
+        if let transform = session.currentFrame?.camera.transform,
+           let basis = CorridorAnalyzer.cameraBasis(from: transform) {
+            userPos = basis.position
+            userFwd = basis.horizontalForward
+        } else {
+            userPos = SIMD3<Float>(snapshot.userPositionXZ.x, 1.2, snapshot.userPositionXZ.y)
+            userFwd = SIMD3<Float>(snapshot.userForwardXZ.x, 0, snapshot.userForwardXZ.y)
+        }
+        return LiDARMeshSnapshot.capture(from: anchors, userPosition: userPos, userForward: userFwd)
+    }
+
+    func openLiDARMeshViewer() {
+        hapticEngine.playGestureConfirm()
+        audioEngine.silenceContinuousTones()
+        activeMeshSnapshot = captureLiDARMeshSnapshot()
+    }
+
     func previewTone(hardness: SurfaceHardness, azimuthRadians: Float = 0) {
         audioEngine.playSampleTone(hardness: hardness, azimuthRadians: azimuthRadians)
     }
@@ -734,7 +779,7 @@ final class NavigationCoordinator: ObservableObject {
     private func handleSnapshot(_ newSnapshot: SpatialSnapshot) {
         self.snapshot = newSnapshot
 
-        guard isRunning, !isPaused, pendingCorrection == nil else {
+        guard isRunning, !isPaused, pendingCorrection == nil, activeMeshSnapshot == nil else {
             audioEngine.silenceContinuousTones()
             return
         }
@@ -747,6 +792,12 @@ final class NavigationCoordinator: ObservableObject {
             statusBanner = "STAIRS DOWN AHEAD"
         } else if newSnapshot.stairsState == .stairsUpAhead {
             statusBanner = "STAIRS UP AHEAD"
+        } else if newSnapshot.stairsState == .stairsAhead {
+            statusBanner = "STAIRS AHEAD"
+        } else if newSnapshot.glassHazard == .mirror {
+            statusBanner = "MIRROR AHEAD (LiDAR may see reflection)"
+        } else if newSnapshot.glassHazard == .windowOrGlass {
+            statusBanner = "GLASS / WINDOW AHEAD"
         } else if newSnapshot.dropOff == .confirmed {
             statusBanner = "WARNING: Drop-off detected ahead!"
         } else if newSnapshot.tiltStatus == .tooHigh {

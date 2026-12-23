@@ -37,6 +37,8 @@ final class VisionObjectRecognizer {
     private var lastPersonScanTime: TimeInterval = 0
     private var lastClassifyScanTime: TimeInterval = 0
     private var lastFeaturePrintTime: TimeInterval = 0
+    private var lastHazardScanTime: TimeInterval = 0
+    private var cachedHazards: VisualHazardHints = .none
     private var identityCache: [VoxelKey: CachedIdentity] = [:]
     private var learnedVisualObjects: [LearnedVisualObject] = []
     private var latestCenterFeaturePrint: VNFeaturePrintObservation?
@@ -45,7 +47,22 @@ final class VisionObjectRecognizer {
     private let personTTL: TimeInterval = 0.55
     private let classifyScanInterval: TimeInterval = 0.30
     private let featurePrintInterval: TimeInterval = 0.80
+    private let hazardScanInterval: TimeInterval = 0.36 // ~2.8 Hz on-device stairs/mirror/glass scan
+    private let hazardTTL: TimeInterval = 1.15
     private let identityTTL: TimeInterval = 5.0
+
+    private static let stairVisionKeywords: [String] = [
+        "stair", "staircase", "stairway", "stairwell", "banister", "handrail", "escalator"
+    ]
+
+    private static let mirrorVisionKeywords: [String] = [
+        "mirror", "looking_glass", "vanity", "reflection"
+    ]
+
+    private static let glassVisionKeywords: [String] = [
+        "window", "windowpane", "glass_door", "sliding_door", "patio_door", "french_door",
+        "shower_door", "windshield", "showcase", "display_case", "aquarium", "glass"
+    ]
 
     // Curated mapping from Apple Vision identifiers -> clean human object noun + natural hardness.
     // Using a curated vocabulary eliminates nonsensical labels like "tile people", "narrow furry people", "apparel", etc.
@@ -176,7 +193,65 @@ final class VisionObjectRecognizer {
         lastPersonScanTime = 0
         lastClassifyScanTime = 0
         lastFeaturePrintTime = 0
+        lastHazardScanTime = 0
+        cachedHazards = .none
         lock.unlock()
+    }
+
+    /// On-device Apple Vision scanner (~2.8 Hz, 0 Gemini API calls) specifically tuned for
+    /// staircases, mirrors, and glass/windows that raw LiDAR alone can miss or misread.
+    func detectVisualHazardsIfNeeded(capturedImage: CVPixelBuffer, timestamp: TimeInterval) -> VisualHazardHints {
+        guard timestamp - lastHazardScanTime >= hazardScanInterval else {
+            if timestamp - lastHazardScanTime > hazardTTL {
+                cachedHazards = .none
+            }
+            return cachedHazards
+        }
+        lastHazardScanTime = timestamp
+
+        let request = VNClassifyImageRequest()
+        // Focus on forward center-lower 70% of portrait view (stairs at feet + mirrors/windows straight ahead).
+        request.regionOfInterest = CGRect(x: 0.15, y: 0.08, width: 0.70, height: 0.74)
+
+        let handler = VNImageRequestHandler(cvPixelBuffer: capturedImage, orientation: .right, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return cachedHazards
+        }
+
+        guard let results = request.results, !results.isEmpty else {
+            cachedHazards = .none
+            return .none
+        }
+
+        var stairsConf: Float = 0
+        var mirrorConf: Float = 0
+        var glassConf: Float = 0
+
+        for obs in results.prefix(15) {
+            guard obs.confidence >= 0.18 else { continue }
+            let id = obs.identifier.lowercased()
+
+            if Self.stairVisionKeywords.contains(where: { id.contains($0) }) {
+                stairsConf = max(stairsConf, obs.confidence)
+            }
+            if Self.mirrorVisionKeywords.contains(where: { id.contains($0) }) {
+                mirrorConf = max(mirrorConf, obs.confidence)
+            }
+            if Self.glassVisionKeywords.contains(where: { id.contains($0) }) {
+                glassConf = max(glassConf, obs.confidence)
+            }
+        }
+
+        let hints = VisualHazardHints(
+            seesStairs: stairsConf >= 0.23,
+            stairsConfidence: stairsConf,
+            seesMirror: mirrorConf >= 0.24,
+            seesGlassOrWindow: glassConf >= 0.26
+        )
+        cachedHazards = hints
+        return hints
     }
 
     func snapshotLatestCenterFeaturePrint() -> VNFeaturePrintObservation? {

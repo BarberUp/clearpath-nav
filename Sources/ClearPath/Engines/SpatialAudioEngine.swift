@@ -117,6 +117,7 @@ final class SpatialAudioEngine: NSObject {
 
     private var stairsUpBuffer: AVAudioPCMBuffer?
     private var stairsDownBuffer: AVAudioPCMBuffer?
+    private var glassBuffer: AVAudioPCMBuffer?
     private var openPathBuffer: AVAudioPCMBuffer?
     private var previewHardBuffer: AVAudioPCMBuffer?
     private var previewSoftBuffer: AVAudioPCMBuffer?
@@ -124,6 +125,7 @@ final class SpatialAudioEngine: NSObject {
 
     private var isStarted = false
     private var lastStairChimeTime: TimeInterval = 0
+    private var lastGlassChimeTime: TimeInterval = 0
 
     var onRouteChanged: ((Bool) -> Void)?
 
@@ -198,16 +200,21 @@ final class SpatialAudioEngine: NSObject {
 
         let now = CACurrentMediaTime()
 
-        // 1. Staircase & confirmed drop-off chimes (debounced so they never spam).
+        // 1. Staircase, glass/mirror, and confirmed drop-off chimes (debounced so they never spam).
         if snapshot.stairsState == .stairsDownAhead || snapshot.dropOff == .confirmed {
             if now - lastStairChimeTime >= 1.65 {
                 lastStairChimeTime = now
                 playChime(stairsDownBuffer, position: AVAudio3DPoint(x: 0, y: -0.6, z: -0.9))
             }
-        } else if snapshot.stairsState == .stairsUpAhead {
+        } else if snapshot.stairsState == .stairsUpAhead || snapshot.stairsState == .stairsAhead {
             if now - lastStairChimeTime >= 2.40 {
                 lastStairChimeTime = now
                 playChime(stairsUpBuffer, position: AVAudio3DPoint(x: 0, y: 0.45, z: -1.0))
+            }
+        } else if snapshot.glassHazard != .none {
+            if now - lastGlassChimeTime >= 2.40 {
+                lastGlassChimeTime = now
+                playChime(glassBuffer, position: AVAudio3DPoint(x: 0, y: 0.1, z: -0.95))
             }
         }
 
@@ -430,6 +437,8 @@ final class SpatialAudioEngine: NSObject {
     private func setupBuffers() {
         stairsUpBuffer = makeArpeggioBuffer(freqs: [523.25, 659.25, 783.99], stepDuration: 0.08, gain: 0.34)
         stairsDownBuffer = makeArpeggioBuffer(freqs: [880.0, 659.25, 440.0], stepDuration: 0.085, gain: 0.42)
+        // High crystalline shimmer interval for mirrors and windows/glass.
+        glassBuffer = makeArpeggioBuffer(freqs: [1567.98, 2093.00], stepDuration: 0.065, gain: 0.24)
         openPathBuffer = makeArpeggioBuffer(freqs: [523.25, 783.99], stepDuration: 0.075, gain: 0.30)
 
         // 0.65s sweeping previews so the user can hear far->close continuous pitch & timbre!

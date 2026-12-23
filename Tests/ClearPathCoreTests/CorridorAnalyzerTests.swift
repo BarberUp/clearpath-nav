@@ -198,4 +198,41 @@ final class CorridorAnalyzerTests: XCTestCase {
         }
         XCTAssertEqual(snap.stairsState, .stairsAhead)
     }
+
+    func testIndoorAStarRoutesAroundWallThroughDoorwayAndComputesHeadingError() {
+        let cellSize: Float = 0.20
+        // Build a wall across z = -1.0m from x = -2.0m to +2.0m, leaving a doorway gap at x = +1.0m..+1.6m.
+        var occupied = Set<MapCellKey>()
+        for gx in -10 ... 10 {
+            if gx >= 5 && gx <= 8 { continue } // Doorway opening
+            occupied.insert(MapCellKey(gx: gx, gz: -5, floor: 0))
+        }
+        let grid = PathfindingGrid(cellSize: cellSize, occupiedCells: occupied, floor: 0)
+        let kitchenPin = SavedPin(name: "Kitchen", position: SIMD3<Float>(0.0, 0.0, -2.0), floor: 0)
+
+        // Start at (0, 0) facing straight North (0, -1); must route RIGHT toward the doorway!
+        let nav = IndoorPathfinder.planRoute(
+            from: SIMD2<Float>(0, 0),
+            userForwardXZ: SIMD2<Float>(0, -1),
+            userRightXZ: SIMD2<Float>(1, 0),
+            to: kitchenPin,
+            grid: grid
+        )
+
+        XCTAssertFalse(nav.hasArrived)
+        XCTAssertGreaterThan(nav.waypoints.count, 2, "Path should bend around the wall through the doorway")
+        XCTAssertGreaterThan(nav.headingErrorRadians, 0.1, "First waypoint toward right-side doorway should be to user's RIGHT (+radians)")
+        XCTAssertFalse(nav.isOnHeading)
+
+        // Standing within 0.5m of the pin triggers arrival!
+        let arrivedNav = IndoorPathfinder.planRoute(
+            from: SIMD2<Float>(0.0, -1.6),
+            userForwardXZ: SIMD2<Float>(0, -1),
+            userRightXZ: SIMD2<Float>(1, 0),
+            to: kitchenPin,
+            grid: grid
+        )
+        XCTAssertTrue(arrivedNav.hasArrived)
+        XCTAssertTrue(arrivedNav.isOnHeading)
+    }
 }

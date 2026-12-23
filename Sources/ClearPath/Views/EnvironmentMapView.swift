@@ -7,6 +7,7 @@ import SwiftUI
 struct EnvironmentMapView: View {
     let map: MapRenderSnapshot
     let snapshot: SpatialSnapshot
+    let activeNavigation: ActiveNavigationState?
     let headingUp: Bool
     let pixelsPerMeter: CGFloat
 
@@ -152,7 +153,46 @@ struct EnvironmentMapView: View {
                 context.draw(labelText, at: CGPoint(x: pt.x, y: pt.y - 14))
             }
 
-            // 7. Live detected person marker (never baked into walls!)
+            // 7. Active A* Navigation route line & dropped pins
+            if let nav = activeNavigation, nav.waypoints.count >= 2 {
+                var routePath = Path()
+                let firstPt = worldToScreen(nav.waypoints[0].x, nav.waypoints[0].y)
+                routePath.move(to: firstPt)
+                for wp in nav.waypoints.dropFirst() {
+                    routePath.addLine(to: worldToScreen(wp.x, wp.y))
+                }
+                context.stroke(
+                    routePath,
+                    with: .color(Color.cyan.opacity(0.95)),
+                    style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round, dash: [10, 6])
+                )
+
+                let destPt = worldToScreen(nav.destination.x, nav.destination.z)
+                var destHalo = Path()
+                destHalo.addEllipse(in: CGRect(x: destPt.x - 16, y: destPt.y - 16, width: 32, height: 32))
+                context.stroke(destHalo, with: .color(.pink), lineWidth: 2.5)
+            }
+
+            for pin in map.pins {
+                let pt = worldToScreen(pin.x, pin.z)
+                guard pt.x >= -60, pt.x <= size.width + 60,
+                      pt.y >= -40, pt.y <= size.height + 40 else { continue }
+
+                let isActiveTarget = (activeNavigation?.destination.id == pin.id)
+                var marker = Path()
+                marker.addEllipse(in: CGRect(x: pt.x - 7, y: pt.y - 7, width: 14, height: 14))
+                context.fill(marker, with: .color(isActiveTarget ? .pink : Color(red: 1.0, green: 0.35, blue: 0.65)))
+                context.stroke(marker, with: .color(.white), lineWidth: 2)
+
+                context.draw(
+                    Text("📍 \(pin.name)")
+                        .font(.caption.bold())
+                        .foregroundColor(isActiveTarget ? .pink : .white),
+                    at: CGPoint(x: pt.x, y: pt.y - 17)
+                )
+            }
+
+            // 8. Live detected person marker (never baked into walls!)
             if let person = snapshot.nearestPerson {
                 let pt = worldToScreen(person.worldPosition.x, person.worldPosition.z)
                 var ring = Path()

@@ -1,11 +1,14 @@
 import ClearPathCore
 import SwiftUI
+import simd
 
 struct ContentView: View {
     @StateObject private var coordinator = NavigationCoordinator()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showGuideSheet = false
     @State private var showGeminiSettings = false
+    @State private var showDropPinSheet = false
+    @State private var showNavigateSheet = false
     @State private var mapScale: CGFloat = 58.0
     @State private var lastMagnification: CGFloat = 1.0
 
@@ -17,6 +20,7 @@ struct ContentView: View {
             EnvironmentMapView(
                 map: coordinator.mapSnapshot,
                 snapshot: coordinator.snapshot,
+                activeNavigation: coordinator.activeNavigation,
                 headingUp: coordinator.isHeadingUpMap,
                 pixelsPerMeter: mapScale
             )
@@ -27,7 +31,7 @@ struct ContentView: View {
             // - Long Press: Gemini detailed movement-focused scene description
             // - Double Tap: Pause / Resume
             // - Swipe Down: Teach / correct object ahead
-            // - Swipe Left/Right: Cycle feedback mode
+            // - Swipe Left/Right: Toggle Tonal/Verbal Nav when navigating, otherwise cycle feedback mode
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(
@@ -49,7 +53,11 @@ struct ContentView: View {
                             if dy > 55 && abs(dy) > abs(dx) {
                                 coordinator.beginObjectCorrection()
                             } else if abs(dx) > abs(dy) {
-                                coordinator.cycleFeedbackMode(forward: dx < 0)
+                                if coordinator.activeNavigation != nil {
+                                    coordinator.toggleNavigationAudioMode()
+                                } else {
+                                    coordinator.cycleFeedbackMode(forward: dx < 0)
+                                }
                             }
                         }
                 )
@@ -80,6 +88,11 @@ struct ContentView: View {
                 Spacer()
 
                 VStack(spacing: 8) {
+                    if let nav = coordinator.activeNavigation {
+                        activeNavigationBanner(nav)
+                    } else {
+                        pinNavigationQuickRow
+                    }
                     lastCueBanner
                     bottomControls
                 }
@@ -123,11 +136,31 @@ struct ContentView: View {
                 lastRuntimeError: coordinator.lastGeminiError
             )
         }
-        .sheet(item: $coordinator.activeMeshSnapshot) { meshSnap in
-            LiDARMeshViewerSheet(
-                meshSnapshot: meshSnap,
-                onRefresh: {
-                    coordinator.captureLiDARMeshSnapshot()
+        .sheet(isPresented: $coordinator.isShowing3DMeshViewer, onDismiss: {
+            coordinator.closeLiDARMeshViewer()
+        }) {
+            LiDARMeshViewerSheet(controller: coordinator.live3DController)
+        }
+        .sheet(isPresented: $showDropPinSheet) {
+            DropPinSheet { name in
+                coordinator.dropPinHere(name: name)
+            }
+        }
+        .sheet(isPresented: $showNavigateSheet) {
+            NavigateToPinSheet(
+                pins: coordinator.savedPins,
+                userPosXZ: coordinator.snapshot.userPositionXZ,
+                onSelect: { pin in
+                    coordinator.startNavigation(to: pin)
+                },
+                onDelete: { id in
+                    coordinator.deletePin(id: id)
+                },
+                onDropNewPin: {
+                    showNavigateSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        showDropPinSheet = true
+                    }
                 }
             )
         }
@@ -292,6 +325,84 @@ struct ContentView: View {
         }
     }
 
+    private var pinNavigationQuickRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                showDropPinSheet = true
+            } label: {
+                Label("Drop Pin", systemImage: "mappin.and.ellipse")
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.pink)
+            }
+
+            Button {
+                showNavigateSheet = true
+            } label: {
+                Label(
+                    coordinator.savedPins.isEmpty ? "Navigate" : "Navigate (\(coordinator.savedPins.count))",
+                    systemImage: "location.north.line.fill"
+                )
+                .font(.caption.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(
+                    coordinator.savedPins.isEmpty ? Color.white.opacity(0.10) : Color.cyan.opacity(0.88),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .foregroundStyle(coordinator.savedPins.isEmpty ? .white.opacity(0.75) : .black)
+            }
+        }
+    }
+
+    private func activeNavigationBanner(_ nav: ActiveNavigationState) -> some View {
+        let deg = Int((nav.headingErrorRadians * 180.0 / .pi).rounded())
+        let headingText: String
+        if nav.isOnHeading {
+            headingText = "ON HEADING"
+        } else if deg < 0 {
+            headingText = "TURN LEFT \(abs(deg))°"
+        } else {
+            headingText = "TURN RIGHT \(deg)°"
+        }
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Image(systemName: "location.north.fill")
+                        .rotationEffect(.radians(Double(nav.headingErrorRadians)))
+                        .foregroundStyle(nav.isOnHeading ? .green : .cyan)
+                    Text("\(nav.destination.name) · \(String(format: "%.1fm", nav.remainingDistanceMeters))")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                }
+                Text("\(headingText) · \(coordinator.navigationAudioMode.displayName) (swipe L/R)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(nav.isOnHeading ? .green : .cyan)
+            }
+            Spacer()
+            Button {
+                coordinator.stopNavigation()
+            } label: {
+                Text("Stop")
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.red.opacity(0.85), in: Capsule())
+                    .foregroundStyle(.white)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(nav.isOnHeading ? Color.green.opacity(0.65) : Color.cyan.opacity(0.65), lineWidth: 1.5)
+        )
+    }
+
     private var lastCueBanner: some View {
         HStack(spacing: 8) {
             if coordinator.isQueryingGemini {
@@ -428,6 +539,157 @@ struct ContentView: View {
         case .notice: return .yellow
         case .caution: return .orange
         case .stop: return .red
+        }
+    }
+}
+
+private struct DropPinSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onDrop: (String) -> Void
+
+    @State private var pinName: String = ""
+    @FocusState private var isFocused: Bool
+
+    private let quickNames = ["Kitchen", "Bedroom", "Living Room", "Front Door", "Bathroom", "Desk", "Couch", "Stairs"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Drop Pin at Your Current Location") {
+                    TextField("Pin name (e.g. Kitchen, Front Door)", text: $pinName)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit { saveAndDismiss() }
+                }
+
+                Section("Quick Labels") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(quickNames, id: \.self) { label in
+                                Button {
+                                    onDrop(label)
+                                    dismiss()
+                                } label: {
+                                    Text(label)
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Color.pink.opacity(0.25), in: Capsule())
+                                        .foregroundStyle(.pink)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .navigationTitle("Drop Pin")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Drop") { saveAndDismiss() }
+                        .disabled(pinName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    isFocused = true
+                }
+            }
+        }
+    }
+
+    private func saveAndDismiss() {
+        let trimmed = pinName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onDrop(trimmed)
+        dismiss()
+    }
+}
+
+private struct NavigateToPinSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let pins: [SavedPin]
+    let userPosXZ: SIMD2<Float>
+    let onSelect: (SavedPin) -> Void
+    let onDelete: (UUID) -> Void
+    let onDropNewPin: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if pins.isEmpty {
+                    Section {
+                        Text("No pins dropped yet. Walk to a room or landmark and tap Drop Pin, then walk somewhere else and navigate back to it!")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            onDropNewPin()
+                        } label: {
+                            Label("Drop a Pin Here", systemImage: "mappin.and.ellipse")
+                                .foregroundStyle(.pink)
+                        }
+                    }
+                } else {
+                    Section("Choose Destination") {
+                        ForEach(pins) { pin in
+                            let dist = simd_distance(userPosXZ, pin.positionXZ)
+                            Button {
+                                onSelect(pin)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "mappin.circle.fill")
+                                        .foregroundStyle(.pink)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(pin.name)
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text("\(String(format: "%.1fm", dist)) away · Floor \(pin.floor)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .swipeActions {
+                                Button(role: .destructive) {
+                                    onDelete(pin.id)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+
+                    Section("Audio Modes While Navigating") {
+                        Text("Swipe Left or Right anytime during navigation to toggle between:")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        LabeledContent("Tonal Beacon", value: "Silent on heading; louder off heading")
+                        LabeledContent("Verbal Nav", value: "Spoken turn-by-turn cues")
+                    }
+                }
+            }
+            .navigationTitle("Audio Navigation")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        onDropNewPin()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
         }
     }
 }

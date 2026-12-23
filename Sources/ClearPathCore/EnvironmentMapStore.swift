@@ -78,6 +78,7 @@ public struct MapRenderSnapshot: Sendable {
     public let freeCells: [MapCellKey]
     public let pathPoints: [SIMD2<Float>]
     public let objects: [MappedObject]
+    public let pins: [SavedPin]
     public let userPositionXZ: SIMD2<Float>
     public let userForwardXZ: SIMD2<Float>
     public let userRightXZ: SIMD2<Float>
@@ -89,6 +90,7 @@ public struct MapRenderSnapshot: Sendable {
         freeCells: [],
         pathPoints: [],
         objects: [],
+        pins: [],
         userPositionXZ: SIMD2<Float>(0, 0),
         userForwardXZ: SIMD2<Float>(0, -1),
         userRightXZ: SIMD2<Float>(1, 0)
@@ -112,6 +114,7 @@ public final class EnvironmentMapStore {
         let cellSize: Float
         let cells: [PersistedCell]
         let objects: [MappedObject]
+        let pins: [SavedPin]?
     }
 
     private struct PersistedCell: Codable {
@@ -126,6 +129,7 @@ public final class EnvironmentMapStore {
     private var cells: [MapCellKey: CellRecord] = [:]
     private var pathByFloor: [Int: [SIMD2<Float>]] = [:]
     private var objects: [MappedObject] = []
+    private var pins: [SavedPin] = []
 
     private var lastUserPosXZ = SIMD2<Float>(0, 0)
     private var lastUserForwardXZ = SIMD2<Float>(0, -1)
@@ -161,11 +165,44 @@ public final class EnvironmentMapStore {
         cells.removeAll()
         pathByFloor.removeAll()
         objects.removeAll()
+        pins.removeAll()
         lastUserPosXZ = SIMD2<Float>(0, 0)
         lastUserForwardXZ = SIMD2<Float>(0, -1)
         lastUserRightXZ = SIMD2<Float>(1, 0)
         currentFloor = 0
         lock.unlock()
+    }
+
+    @discardableResult
+    public func addPin(name: String, at position: SIMD3<Float>, floor: Int) -> SavedPin {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pin = SavedPin(name: trimmed.isEmpty ? "Pin \(pins.count + 1)" : trimmed, position: position, floor: floor)
+        lock.lock()
+        pins.append(pin)
+        lock.unlock()
+        return pin
+    }
+
+    public func removePin(id: UUID) {
+        lock.lock()
+        pins.removeAll { $0.id == id }
+        lock.unlock()
+    }
+
+    public func allPins() -> [SavedPin] {
+        lock.lock()
+        defer { lock.unlock() }
+        return pins
+    }
+
+    public func pathfindingGrid(forFloor floor: Int) -> PathfindingGrid {
+        lock.lock()
+        defer { lock.unlock() }
+        var occupied = Set<MapCellKey>()
+        for (key, rec) in cells where key.floor == floor && rec.logOdds >= 3 && rec.kind != .free {
+            occupied.insert(key)
+        }
+        return PathfindingGrid(cellSize: cellSize, occupiedCells: occupied, floor: floor)
     }
 
     /// Integrates LiDAR rays into the log-odds 2D map, carving free space and excluding people.
@@ -485,6 +522,7 @@ public final class EnvironmentMapStore {
         }
 
         let visibleObjects = objects.filter { $0.floor == currentFloor && ($0.isUserCorrected || $0.seenCount >= 2) }
+        let visiblePins = pins.filter { $0.floor == currentFloor }
 
         return MapRenderSnapshot(
             cellSize: cellSize,
@@ -493,6 +531,7 @@ public final class EnvironmentMapStore {
             freeCells: free,
             pathPoints: pathByFloor[currentFloor] ?? [],
             objects: visibleObjects,
+            pins: visiblePins,
             userPositionXZ: lastUserPosXZ,
             userForwardXZ: lastUserForwardXZ,
             userRightXZ: lastUserRightXZ
@@ -504,7 +543,7 @@ public final class EnvironmentMapStore {
         let persistedCells = cells.map {
             PersistedCell(gx: $0.key.gx, gz: $0.key.gz, floor: $0.key.floor, kind: $0.value.kind, logOdds: $0.value.logOdds)
         }
-        let payload = PersistedPayload(cellSize: cellSize, cells: persistedCells, objects: objects)
+        let payload = PersistedPayload(cellSize: cellSize, cells: persistedCells, objects: objects, pins: pins)
         lock.unlock()
         return try? JSONEncoder().encode(payload)
     }
@@ -519,6 +558,7 @@ public final class EnvironmentMapStore {
             cells[MapCellKey(gx: c.gx, gz: c.gz, floor: c.floor)] = CellRecord(kind: c.kind, logOdds: c.logOdds)
         }
         objects = payload.objects
+        pins = payload.pins ?? []
         lock.unlock()
         return true
     }

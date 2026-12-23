@@ -228,6 +228,83 @@ public enum TiltStatus: Equatable, Sendable {
     case tooLow
 }
 
+public enum NavigationAudioMode: String, CaseIterable, Identifiable, Sendable {
+    case tonalBeacon
+    case verbal
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .tonalBeacon: return "Tonal Beacon"
+        case .verbal: return "Verbal Nav"
+        }
+    }
+
+    public func toggled() -> NavigationAudioMode {
+        self == .tonalBeacon ? .verbal : .tonalBeacon
+    }
+}
+
+public struct SavedPin: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var x: Float
+    public var y: Float
+    public var z: Float
+    public var floor: Int
+
+    public var positionXZ: SIMD2<Float> { SIMD2<Float>(x, z) }
+    public var position: SIMD3<Float> { SIMD3<Float>(x, y, z) }
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        position: SIMD3<Float>,
+        floor: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.x = position.x
+        self.y = position.y
+        self.z = position.z
+        self.floor = floor
+    }
+}
+
+public struct ActiveNavigationState: Sendable {
+    public let destination: SavedPin
+    public let waypoints: [SIMD2<Float>]
+    public let remainingDistanceMeters: Float
+    /// Signed heading error in radians relative to user's forward direction:
+    /// negative = target is to your LEFT, positive = target is to your RIGHT, 0 = dead ahead.
+    public let headingErrorRadians: Float
+    public let nextWaypoint: SIMD2<Float>
+    public let isOnHeading: Bool
+    public let verbalInstruction: String
+    public let hasArrived: Bool
+
+    public init(
+        destination: SavedPin,
+        waypoints: [SIMD2<Float>],
+        remainingDistanceMeters: Float,
+        headingErrorRadians: Float,
+        nextWaypoint: SIMD2<Float>,
+        isOnHeading: Bool,
+        verbalInstruction: String,
+        hasArrived: Bool
+    ) {
+        self.destination = destination
+        self.waypoints = waypoints
+        self.remainingDistanceMeters = remainingDistanceMeters
+        self.headingErrorRadians = headingErrorRadians
+        self.nextWaypoint = nextWaypoint
+        self.isOnHeading = isOnHeading
+        self.verbalInstruction = verbalInstruction
+        self.hasArrived = hasArrived
+    }
+}
+
 public enum FeedbackMode: String, CaseIterable, Identifiable, Sendable {
     case sonarOnly
     case sonarAndHaptics

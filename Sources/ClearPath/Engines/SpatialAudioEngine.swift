@@ -109,15 +109,18 @@ final class SpatialAudioEngine: NSObject {
     private let centerOsc: ContinuousOscillator
     private let leftOsc: ContinuousOscillator
     private let rightOsc: ContinuousOscillator
+    private let beaconOsc: ContinuousOscillator
 
     private var centerNode: AVAudioSourceNode!
     private var leftNode: AVAudioSourceNode!
     private var rightNode: AVAudioSourceNode!
+    private var beaconNode: AVAudioSourceNode!
     private let chimePlayer = AVAudioPlayerNode()
 
     private var stairsUpBuffer: AVAudioPCMBuffer?
     private var stairsDownBuffer: AVAudioPCMBuffer?
     private var glassBuffer: AVAudioPCMBuffer?
+    private var arrivalBuffer: AVAudioPCMBuffer?
     private var openPathBuffer: AVAudioPCMBuffer?
     private var previewHardBuffer: AVAudioPCMBuffer?
     private var previewSoftBuffer: AVAudioPCMBuffer?
@@ -133,6 +136,7 @@ final class SpatialAudioEngine: NSObject {
         self.centerOsc = ContinuousOscillator(sampleRate: sampleRate)
         self.leftOsc = ContinuousOscillator(sampleRate: sampleRate)
         self.rightOsc = ContinuousOscillator(sampleRate: sampleRate)
+        self.beaconOsc = ContinuousOscillator(sampleRate: sampleRate)
         super.init()
         setupBuffers()
         setupGraph()
@@ -186,6 +190,77 @@ final class SpatialAudioEngine: NSObject {
         centerOsc.silence()
         leftOsc.silence()
         rightOsc.silence()
+        beaconOsc.silence()
+    }
+
+    /// Drives the pure-tonal navigation beacon:
+    /// - On heading (`|error| <= 14°`): completely silent.
+    /// - Off heading (`|error| > 14°`): smooth stereo tone placed in the ear you should turn toward,
+    ///   getting louder and higher the further off-heading you are, preserving environment material timbre.
+    func updateNavigationBeacon(
+        state: ActiveNavigationState?,
+        environmentHardness: SurfaceHardness,
+        enabled: Bool
+    ) {
+        guard enabled, let nav = state, !nav.hasArrived else {
+            beaconOsc.silence()
+            return
+        }
+        if !isStarted || !engine.isRunning {
+            start()
+        }
+
+        guard !nav.isOnHeading else {
+            beaconOsc.silence()
+            return
+        }
+
+        let errRad = nav.headingErrorRadians
+        let absErr = abs(errRad)
+        let deadzone = IndoorPathfinder.onHeadingToleranceRadians
+        // Normalized off-heading severity: 0.0 just outside 14° -> 1.0 at 180° (facing opposite way).
+        let offRatio = max(0.0, min(1.0, Double((absErr - deadzone) / (Float.pi - deadzone))))
+
+        let hardBlend: Double
+        let personBlend: Double
+        switch environmentHardness {
+        case .soft:
+            hardBlend = 0.0
+            personBlend = 0.0
+        case .person:
+            hardBlend = 0.25
+            personBlend = 1.0
+        case .hard:
+            hardBlend = 1.0
+            personBlend = 0.0
+        case .unknown:
+            hardBlend = 0.45
+            personBlend = 0.0
+        }
+
+        // Smooth pitch rise (200 Hz slightly off -> 560 Hz turned backwards) and volume ramp (quiet -> loud).
+        let frequency = 200.0 * pow(2.8, offRatio)
+        let amplitude = 0.05 + 0.34 * pow(offRatio, 1.25)
+
+        // Spatialize strongly toward the ear you should turn toward (negative = left ear, positive = right ear).
+        let panSign: Float = errRad < 0 ? -1.0 : 1.0
+        let lateral = panSign * min(1.0, 0.45 + Float(offRatio) * 0.55)
+        let forwardZ = -max(0.15, cos(min(absErr, Float.pi / 2.0)))
+        beaconNode.position = AVAudio3DPoint(x: lateral * 1.1, y: 0.15, z: forwardZ)
+
+        beaconOsc.setTarget(
+            ToneTarget(
+                frequency: frequency,
+                amplitude: amplitude,
+                hardBlend: hardBlend,
+                personBlend: personBlend
+            )
+        )
+    }
+
+    func playArrivalChime() {
+        if !isStarted || !engine.isRunning { start() }
+        playChime(arrivalBuffer, position: AVAudio3DPoint(x: 0, y: 0.2, z: -1.0))
     }
 
     /// Updates continuous 3D spatial tones and occasional staircase/drop-off chimes.
@@ -368,16 +443,19 @@ final class SpatialAudioEngine: NSObject {
         centerNode = centerOsc.makeSourceNode(format: monoFormat)
         leftNode = leftOsc.makeSourceNode(format: monoFormat)
         rightNode = rightOsc.makeSourceNode(format: monoFormat)
+        beaconNode = beaconOsc.makeSourceNode(format: monoFormat)
 
         engine.attach(environment)
         engine.attach(centerNode)
         engine.attach(leftNode)
         engine.attach(rightNode)
+        engine.attach(beaconNode)
         engine.attach(chimePlayer)
 
         engine.connect(centerNode, to: environment, format: monoFormat)
         engine.connect(leftNode, to: environment, format: monoFormat)
         engine.connect(rightNode, to: environment, format: monoFormat)
+        engine.connect(beaconNode, to: environment, format: monoFormat)
         engine.connect(chimePlayer, to: environment, format: monoFormat)
 
         environment.listenerPosition = AVAudio3DPoint(x: 0, y: 0, z: 0)
@@ -397,6 +475,7 @@ final class SpatialAudioEngine: NSObject {
         centerNode.renderingAlgorithm = algo
         leftNode.renderingAlgorithm = algo
         rightNode.renderingAlgorithm = algo
+        beaconNode.renderingAlgorithm = algo
         chimePlayer.renderingAlgorithm = algo
         onRouteChanged?(headphones)
     }
@@ -439,6 +518,7 @@ final class SpatialAudioEngine: NSObject {
         stairsDownBuffer = makeArpeggioBuffer(freqs: [880.0, 659.25, 440.0], stepDuration: 0.085, gain: 0.42)
         // High crystalline shimmer interval for mirrors and windows/glass.
         glassBuffer = makeArpeggioBuffer(freqs: [1567.98, 2093.00], stepDuration: 0.065, gain: 0.24)
+        arrivalBuffer = makeArpeggioBuffer(freqs: [523.25, 659.25, 783.99, 1046.50], stepDuration: 0.085, gain: 0.36)
         openPathBuffer = makeArpeggioBuffer(freqs: [523.25, 783.99], stepDuration: 0.075, gain: 0.30)
 
         // 0.65s sweeping previews so the user can hear far->close continuous pitch & timbre!

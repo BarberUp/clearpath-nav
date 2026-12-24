@@ -257,12 +257,28 @@ final class CorridorAnalyzerTests: XCTestCase {
             to: upstairsPin,
             walkedNodes: walkedNodes
         )
-        if case .goingUp = navNearStairs.upcomingStairs {
-            // Expected!
+        if case .goingUp(let stairDist) = navNearStairs.upcomingStairs {
+            XCTAssertEqual(stairDist, 0.5, accuracy: 0.1)
         } else {
             XCTFail("Expected proactive .goingUp stairs forecast near bottom of stairs, got \(navNearStairs.upcomingStairs)")
         }
         XCTAssertTrue(navNearStairs.verbalInstruction.lowercased().contains("stairs going up"))
+
+        // B2. Approaching the top of the stairs going back downstairs proactively announces stairs DOWN!
+        let downstairsPin = store.addPin(name: "Front Door", at: SIMD3<Float>(0.0, 0.0, 0.0), floor: 0)
+        let navNearTopOfStairs = IndoorPathfinder.planWalkedRoute(
+            from: SIMD3<Float>(1.5, 2.4, -3.0),
+            userForwardXZ: SIMD2<Float>(1, 0),
+            userRightXZ: SIMD2<Float>(0, 1),
+            to: downstairsPin,
+            walkedNodes: walkedNodes
+        )
+        if case .goingDown(let stairDist) = navNearTopOfStairs.upcomingStairs {
+            XCTAssertEqual(stairDist, 0.5, accuracy: 0.1)
+        } else {
+            XCTFail("Expected proactive .goingDown stairs forecast near top of stairs, got \(navNearTopOfStairs.upcomingStairs)")
+        }
+        XCTAssertTrue(navNearTopOfStairs.verbalInstruction.lowercased().contains("stairs going down"))
 
         // C. Standing upstairs within 0.5m of the pin triggers true 3D arrival!
         let navArrived = IndoorPathfinder.planWalkedRoute(

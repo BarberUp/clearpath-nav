@@ -287,19 +287,20 @@ public enum IndoorPathfinder {
             let b = nodePath[i + 1]
             let segDist = simd_distance(a.position, b.position)
             let segDY = b.y - a.y
+            let distToNext = distAccum + segDist
 
-            if distAccum <= 2.6 && (b.isStairNode || abs(segDY) >= 0.14) {
+            if distToNext <= 2.6 && (b.isStairNode || abs(segDY) >= 0.14) {
                 // Inspect the net climb/drop across the stair span (up to 4 nodes ahead).
                 let endIdx = min(nodePath.count - 1, i + 4)
                 let netDY = nodePath[endIdx].y - a.y
                 if netDY >= 0.22 {
-                    return distAccum <= 0.45 ? .currentlyOnStairsUp : .goingUp(distanceMeters: distAccum)
+                    return distToNext <= 0.25 ? .currentlyOnStairsUp : .goingUp(distanceMeters: distToNext)
                 } else if netDY <= -0.22 {
-                    return distAccum <= 0.45 ? .currentlyOnStairsDown : .goingDown(distanceMeters: distAccum)
+                    return distToNext <= 0.25 ? .currentlyOnStairsDown : .goingDown(distanceMeters: distToNext)
                 }
             }
 
-            distAccum += segDist
+            distAccum = distToNext
             if distAccum > 2.6 { break }
         }
 

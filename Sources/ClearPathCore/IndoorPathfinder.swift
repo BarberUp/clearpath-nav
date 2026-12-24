@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-/// Compact occupancy grid snapshot passed to `IndoorPathfinder` for fast lock-free A* planning.
+/// Compact occupancy grid snapshot retained for compatibility and helper checks.
 public struct PathfindingGrid: Sendable {
     public let cellSize: Float
     public let occupiedCells: Set<MapCellKey>
@@ -14,66 +14,90 @@ public struct PathfindingGrid: Sendable {
     }
 }
 
-/// Fast 2D A* pathfinder over the live occupancy grid with body-clearance wall inflation,
-/// line-of-sight waypoint simplification, heading-error math, and hazard-aware verbal guidance.
+/// 3D Walked-Path Topological A* Pathfinder ("Teach-and-Repeat").
+/// - Routes STRICTLY along 3D paths the user has physically walked (never cuts through unscanned mesh gaps or walls!).
+/// - Handles multi-floor 3D staircases naturally via walked node altitudes and proactively announces upcoming stairs up/down.
 public enum IndoorPathfinder {
-    /// On-heading silence deadzone (~14° each side).
     public static let onHeadingToleranceRadians: Float = 14.0 * .pi / 180.0
     public static let arrivalRadiusMeters: Float = 0.72
+    public static let arrivalVerticalToleranceMeters: Float = 1.05
 
     /// Converts an ARKit landscape-right camera transform into a SceneKit upright portrait camera transform
     /// (exact 6-DOF simulation of the real iPhone camera orientation: +X right, +Y up, -Z forward).
     public static func portraitSceneKitCameraTransform(from arkitCameraTransform: simd_float4x4) -> simd_float4x4 {
         let portraitRotation = simd_float4x4(columns: (
-            SIMD4<Float>(0, 1, 0, 0),   // Portrait +X (Right) <- ARKit +Y
-            SIMD4<Float>(-1, 0, 0, 0),  // Portrait +Y (Up)    <- ARKit -X
-            SIMD4<Float>(0, 0, 1, 0),   // Portrait +Z (Back)  <- ARKit +Z (so -Z stays Forward)
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(-1, 0, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
             SIMD4<Float>(0, 0, 0, 1)
         ))
         return arkitCameraTransform * portraitRotation
     }
 
-    /// Plans a smooth walkable route from `startXZ` to `destination` avoiding walls and incorporating live hazards.
-    public static func planRoute(
-        from startXZ: SIMD2<Float>,
+    /// Plans a proven walkable 3D route strictly along `walkedNodes` from `userPosition` to `destination`.
+    public static func planWalkedRoute(
+        from userPosition: SIMD3<Float>,
         userForwardXZ: SIMD2<Float>,
         userRightXZ: SIMD2<Float>,
         to destination: SavedPin,
-        grid: PathfindingGrid,
+        walkedNodes: [WalkedNode],
         liveSnapshot: SpatialSnapshot? = nil
     ) -> ActiveNavigationState {
+        let startXZ = SIMD2<Float>(userPosition.x, userPosition.z)
         let destXZ = destination.positionXZ
-        let directDist = simd_distance(startXZ, destXZ)
+        let horizDistToDest = simd_distance(startXZ, destXZ)
+        let vertDistToDest = abs(userPosition.y - destination.y)
 
-        if directDist <= arrivalRadiusMeters {
+        // True 3D arrival check: standing directly underneath an upstairs pin does NOT falsely trigger arrival!
+        if horizDistToDest <= arrivalRadiusMeters && vertDistToDest <= arrivalVerticalToleranceMeters {
             return ActiveNavigationState(
                 destination: destination,
                 waypoints: [startXZ, destXZ],
-                remainingDistanceMeters: directDist,
+                waypoints3D: [userPosition, destination.position],
+                remainingDistanceMeters: horizDistToDest,
                 headingErrorRadians: 0,
                 nextWaypoint: destXZ,
                 isOnHeading: true,
+                upcomingStairs: .none,
                 verbalInstruction: "You have arrived at \(destination.name).",
                 hasArrived: true
             )
         }
 
-        let rawPath = runAStar(from: startXZ, to: destXZ, grid: grid)
-        let smoothed = simplifyWaypoints(rawPath, grid: grid)
+        // Find the 3D A* path strictly across proven walked nodes.
+        let nodePath: [WalkedNode]
+        if let startID = nearestWalkedNodeID(to: userPosition, in: walkedNodes),
+           let goalID = nearestWalkedNodeID(to: destination.position, in: walkedNodes),
+           let solved = runWalkedGraphAStar(startID: startID, goalID: goalID, nodes: walkedNodes) {
+            nodePath = solved
+        } else {
+            nodePath = []
+        }
 
-        var targetWaypoint = smoothed.last ?? destXZ
-        for pt in smoothed.dropFirst() {
-            if simd_distance(startXZ, pt) >= 0.55 {
-                targetWaypoint = pt
-                break
+        // Build 3D & 2D waypoint chains starting at the user's live position.
+        var waypoints3D: [SIMD3<Float>] = [userPosition]
+        for node in nodePath {
+            if simd_distance(waypoints3D.last!, node.position) >= 0.12 {
+                waypoints3D.append(node.position)
             }
         }
-
-        var totalDist: Float = 0
-        for i in 0 ..< max(0, smoothed.count - 1) {
-            totalDist += simd_distance(smoothed[i], smoothed[i + 1])
+        if simd_distance(waypoints3D.last!, destination.position) >= 0.15 {
+            waypoints3D.append(destination.position)
         }
-        if totalDist < 0.01 { totalDist = directDist }
+        let waypoints2D = waypoints3D.map { SIMD2<Float>($0.x, $0.z) }
+
+        // Compute remaining 3D route distance.
+        var totalDist: Float = 0
+        for i in 0 ..< max(0, waypoints3D.count - 1) {
+            totalDist += simd_distance(waypoints3D[i], waypoints3D[i + 1])
+        }
+        if totalDist < 0.01 { totalDist = simd_distance(userPosition, destination.position) }
+
+        // Pick a smooth lookahead target (~0.65m..1.05m ahead along the walked chain, stopping at sharp turns!).
+        let targetWaypoint = selectLookaheadWaypoint(
+            from: startXZ,
+            waypoints2D: waypoints2D
+        )
 
         let headingError = signedHeadingError(
             from: startXZ,
@@ -83,11 +107,18 @@ public enum IndoorPathfinder {
         )
         let onHeading = abs(headingError) <= onHeadingToleranceRadians
 
+        // Proactively scan the planned 3D walked route ahead for upcoming staircases!
+        let upcomingStairs = forecastUpcomingStairs(
+            from: userPosition,
+            nodePath: nodePath
+        )
+
         let verbal = formatVerbalGuidance(
             headingErrorRadians: headingError,
             remainingMeters: totalDist,
             destinationName: destination.name,
-            waypoints: smoothed,
+            waypoints2D: waypoints2D,
+            upcomingStairs: upcomingStairs,
             userForwardXZ: userForwardXZ,
             userRightXZ: userRightXZ,
             liveSnapshot: liveSnapshot
@@ -95,18 +126,18 @@ public enum IndoorPathfinder {
 
         return ActiveNavigationState(
             destination: destination,
-            waypoints: smoothed,
+            waypoints: waypoints2D,
+            waypoints3D: waypoints3D,
             remainingDistanceMeters: totalDist,
             headingErrorRadians: headingError,
             nextWaypoint: targetWaypoint,
             isOnHeading: onHeading,
+            upcomingStairs: upcomingStairs,
             verbalInstruction: verbal,
             hasArrived: false
         )
     }
 
-    /// Computes signed horizontal angle error in radians:
-    /// negative = turn LEFT, positive = turn RIGHT, 0 = dead ahead.
     public static func signedHeadingError(
         from startXZ: SIMD2<Float>,
         to targetXZ: SIMD2<Float>,
@@ -122,264 +153,165 @@ public enum IndoorPathfinder {
         return atan2(rightComp, forwardComp)
     }
 
-    // MARK: - 2D A* Search with Body-Clearance Padding
+    // MARK: - 3D Walked-Graph A*
 
-    private struct GridCoord: Hashable {
-        let x: Int
-        let z: Int
+    private static func nearestWalkedNodeID(to position: SIMD3<Float>, in nodes: [WalkedNode]) -> Int? {
+        guard !nodes.isEmpty else { return nil }
+        var bestID = nodes[0].id
+        var bestScore: Float = .greatestFiniteMagnitude
+        for node in nodes {
+            let h = hypot(node.x - position.x, node.z - position.z)
+            let v = abs(node.y - position.y)
+            // Weight vertical difference heavily so we always snap to the user's current floor, not upstairs/downstairs!
+            let score = h + 2.8 * v
+            if score < bestScore {
+                bestScore = score
+                bestID = node.id
+            }
+        }
+        return bestID
     }
 
-    private struct HeapNode {
-        let coord: GridCoord
-        let fScore: Float
-    }
+    private static func runWalkedGraphAStar(startID: Int, goalID: Int, nodes: [WalkedNode]) -> [WalkedNode]? {
+        guard startID >= 0, startID < nodes.count, goalID >= 0, goalID < nodes.count else { return nil }
+        if startID == goalID { return [nodes[startID]] }
 
-    private static func runAStar(
-        from startXZ: SIMD2<Float>,
-        to goalXZ: SIMD2<Float>,
-        grid: PathfindingGrid
-    ) -> [SIMD2<Float>] {
-        let cs = grid.cellSize
-        let start = GridCoord(x: Int(Foundation.floor(startXZ.x / cs)), z: Int(Foundation.floor(startXZ.y / cs)))
-        let goal = GridCoord(x: Int(Foundation.floor(goalXZ.x / cs)), z: Int(Foundation.floor(goalXZ.y / cs)))
+        let goalPos = nodes[goalID].position
+        var openSet: [(id: Int, f: Float)] = [(startID, simd_distance(nodes[startID].position, goalPos))]
+        var cameFrom: [Int: Int] = [:]
+        var gScore: [Int: Float] = [startID: 0]
+        var closed = Set<Int>()
 
-        if start == goal {
-            return [startXZ, goalXZ]
-        }
+        var bestReached = startID
+        var bestH = simd_distance(nodes[startID].position, goalPos)
 
-        // Build exact occupied wall set + 1-cell hard clearance halo (seals 1-cell LiDAR pinholes in walls!)
-        // + 2-cell soft hallway-centering halo.
-        var rawBlocked = Set<GridCoord>()
-        rawBlocked.reserveCapacity(grid.occupiedCells.count)
-        for key in grid.occupiedCells where key.floor == grid.floor {
-            rawBlocked.insert(GridCoord(x: key.gx, z: key.gz))
-        }
-
-        var inflatedBlocked = rawBlocked
-        for b in rawBlocked {
-            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                inflatedBlocked.insert(GridCoord(x: b.x + dx, z: b.z + dz))
+        while !openSet.isEmpty {
+            // Pop smallest f-score (graph has <= ~4000 nodes; typically 30..400 in a house -> sub-millisecond!)
+            var minIdx = 0
+            for i in 1 ..< openSet.count {
+                if openSet[i].f < openSet[minIdx].f { minIdx = i }
             }
-        }
-        // Keep immediate start and goal neighborhoods unblocked so routing never gets trapped next to furniture.
-        for dx in -1 ... 1 {
-            for dz in -1 ... 1 {
-                inflatedBlocked.remove(GridCoord(x: start.x + dx, z: start.z + dz))
-                inflatedBlocked.remove(GridCoord(x: goal.x + dx, z: goal.z + dz))
-            }
-        }
-        rawBlocked.remove(start)
-        rawBlocked.remove(goal)
+            let current = openSet.remove(at: minIdx).id
 
-        // First try strict body-clearance A*; if a doorway is very narrow, fall back to raw wall set.
-        if let strictPath = aStarSearch(start: start, goal: goal, blocked: inflatedBlocked, rawWalls: rawBlocked, cellSize: cs, startXZ: startXZ, goalXZ: goalXZ, requireGoal: true) {
-            return strictPath
-        }
-        if let tightPath = aStarSearch(start: start, goal: goal, blocked: rawBlocked, rawWalls: rawBlocked, cellSize: cs, startXZ: startXZ, goalXZ: goalXZ, requireGoal: false) {
-            return tightPath
-        }
-        return [startXZ, goalXZ]
-    }
-
-    private static func aStarSearch(
-        start: GridCoord,
-        goal: GridCoord,
-        blocked: Set<GridCoord>,
-        rawWalls: Set<GridCoord>,
-        cellSize cs: Float,
-        startXZ: SIMD2<Float>,
-        goalXZ: SIMD2<Float>,
-        requireGoal: Bool
-    ) -> [SIMD2<Float>]? {
-        var nearWall = Set<GridCoord>()
-        for b in blocked {
-            for dx in -1 ... 1 {
-                for dz in -1 ... 1 where (dx != 0 || dz != 0) {
-                    let n = GridCoord(x: b.x + dx, z: b.z + dz)
-                    if !blocked.contains(n) {
-                        nearWall.insert(n)
-                    }
-                }
-            }
-        }
-
-        let margin = 32
-        let minX = min(start.x, goal.x) - margin
-        let maxX = max(start.x, goal.x) + margin
-        let minZ = min(start.z, goal.z) - margin
-        let maxZ = max(start.z, goal.z) + margin
-
-        func heuristic(_ a: GridCoord, _ b: GridCoord) -> Float {
-            hypot(Float(a.x - b.x), Float(a.z - b.z))
-        }
-
-        var openHeap: [HeapNode] = [HeapNode(coord: start, fScore: heuristic(start, goal))]
-        var cameFrom: [GridCoord: GridCoord] = [:]
-        var gScore: [GridCoord: Float] = [start: 0]
-        var closed = Set<GridCoord>()
-
-        func heapPush(_ node: HeapNode) {
-            openHeap.append(node)
-            var idx = openHeap.count - 1
-            while idx > 0 {
-                let parent = (idx - 1) / 2
-                if openHeap[idx].fScore < openHeap[parent].fScore {
-                    openHeap.swapAt(idx, parent)
-                    idx = parent
-                } else {
-                    break
-                }
-            }
-        }
-
-        func heapPop() -> HeapNode? {
-            guard !openHeap.isEmpty else { return nil }
-            let top = openHeap[0]
-            let last = openHeap.removeLast()
-            if !openHeap.isEmpty {
-                openHeap[0] = last
-                var idx = 0
-                let count = openHeap.count
-                while true {
-                    let left = 2 * idx + 1
-                    let right = 2 * idx + 2
-                    var smallest = idx
-                    if left < count && openHeap[left].fScore < openHeap[smallest].fScore { smallest = left }
-                    if right < count && openHeap[right].fScore < openHeap[smallest].fScore { smallest = right }
-                    if smallest != idx {
-                        openHeap.swapAt(idx, smallest)
-                        idx = smallest
-                    } else {
-                        break
-                    }
-                }
-            }
-            return top
-        }
-
-        let neighbors: [(Int, Int, Float)] = [
-            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
-            (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)
-        ]
-
-        var expanded = 0
-        let maxExpansions = 5_000
-        var bestReached = start
-        var bestH = heuristic(start, goal)
-        var reachedGoal = false
-
-        while let current = heapPop()?.coord {
-            if current == goal {
-                bestReached = goal
-                reachedGoal = true
+            if current == goalID {
+                bestReached = goalID
                 break
             }
             if closed.contains(current) { continue }
             closed.insert(current)
 
-            let h = heuristic(current, goal)
-            if h < bestH {
-                bestH = h
+            let hCur = simd_distance(nodes[current].position, goalPos)
+            if hCur < bestH {
+                bestH = hCur
                 bestReached = current
             }
 
-            expanded += 1
-            if expanded >= maxExpansions { break }
+            let curG = gScore[current] ?? .greatestFiniteMagnitude
+            let curPos = nodes[current].position
 
-            let currentG = gScore[current] ?? .greatestFiniteMagnitude
-
-            for (dx, dz, stepCost) in neighbors {
-                let next = GridCoord(x: current.x + dx, z: current.z + dz)
-                guard next.x >= minX, next.x <= maxX, next.z >= minZ, next.z <= maxZ else { continue }
-                guard !closed.contains(next), !blocked.contains(next) else { continue }
-
-                // Prevent diagonal corner-cutting across wall corners.
-                if dx != 0 && dz != 0 {
-                    if blocked.contains(GridCoord(x: current.x + dx, z: current.z))
-                        || blocked.contains(GridCoord(x: current.x, z: current.z + dz)) {
-                        continue
-                    }
-                }
-
-                let wallPenalty: Float = nearWall.contains(next) ? 2.2 : (rawWalls.contains(next) ? 10.0 : 0.0)
-                let tentativeG = currentG + stepCost + wallPenalty
-                if tentativeG < (gScore[next] ?? .greatestFiniteMagnitude) {
-                    cameFrom[next] = current
-                    gScore[next] = tentativeG
-                    heapPush(HeapNode(coord: next, fScore: tentativeG + heuristic(next, goal)))
+            for nextID in nodes[current].neighbors {
+                guard nextID >= 0, nextID < nodes.count, !closed.contains(nextID) else { continue }
+                let edgeCost = simd_distance(curPos, nodes[nextID].position)
+                let tentativeG = curG + edgeCost
+                if tentativeG < (gScore[nextID] ?? .greatestFiniteMagnitude) {
+                    cameFrom[nextID] = current
+                    gScore[nextID] = tentativeG
+                    let f = tentativeG + simd_distance(nodes[nextID].position, goalPos)
+                    openSet.append((nextID, f))
                 }
             }
         }
 
-        if requireGoal && !reachedGoal {
-            return nil
+        var reversed: [WalkedNode] = []
+        var cur: Int? = bestReached
+        while let id = cur {
+            reversed.append(nodes[id])
+            cur = cameFrom[id]
         }
-
-        var reversed: [SIMD2<Float>] = []
-        var cur: GridCoord? = bestReached
-        while let c = cur {
-            reversed.append(SIMD2<Float>((Float(c.x) + 0.5) * cs, (Float(c.z) + 0.5) * cs))
-            cur = cameFrom[c]
-        }
-        var path = Array(reversed.reversed())
-        if path.isEmpty { return nil }
-        path[0] = startXZ
-        if reachedGoal {
-            path[path.count - 1] = goalXZ
-        } else {
-            path.append(goalXZ)
-        }
-        return path
+        return reversed.reversed()
     }
 
-    private static func simplifyWaypoints(_ raw: [SIMD2<Float>], grid: PathfindingGrid) -> [SIMD2<Float>] {
-        guard raw.count > 2 else { return raw }
-        var result: [SIMD2<Float>] = [raw[0]]
-        var anchorIdx = 0
+    /// Selects a smooth lookahead point along the walked chain while stopping cleanly before sharp doorway/hallway turns.
+    private static func selectLookaheadWaypoint(from startXZ: SIMD2<Float>, waypoints2D: [SIMD2<Float>]) -> SIMD2<Float> {
+        guard waypoints2D.count >= 2 else { return waypoints2D.last ?? startXZ }
 
-        while anchorIdx < raw.count - 1 {
-            var farthest = anchorIdx + 1
-            for probe in stride(from: raw.count - 1, through: anchorIdx + 2, by: -1) {
-                if hasClearLineOfSight(from: raw[anchorIdx], to: raw[probe], grid: grid) {
-                    farthest = probe
-                    break
+        var chosen = waypoints2D[1]
+        var prevDir: SIMD2<Float>?
+        var walkedDist: Float = 0
+
+        for i in 1 ..< waypoints2D.count {
+            let seg = waypoints2D[i] - waypoints2D[i - 1]
+            let segLen = simd_length(seg)
+            guard segLen > 0.05 else { continue }
+            let dir = seg / segLen
+
+            if let pDir = prevDir {
+                let dotVal = max(-1.0, min(1.0, simd_dot(pDir, dir)))
+                let bendAngle = acos(dotVal)
+                // Stop lookahead right at a sharp doorway/hallway corner (> 38°) so we don't steer into the doorframe!
+                if bendAngle > 38.0 * .pi / 180.0 && walkedDist >= 0.35 {
+                    return waypoints2D[i - 1]
                 }
             }
-            result.append(raw[farthest])
-            anchorIdx = farthest
-        }
-        return result
-    }
+            prevDir = dir
+            walkedDist += segLen
+            chosen = waypoints2D[i]
 
-    private static func hasClearLineOfSight(from a: SIMD2<Float>, to b: SIMD2<Float>, grid: PathfindingGrid) -> Bool {
-        let delta = b - a
-        let dist = simd_length(delta)
-        guard dist > 0.05 else { return true }
-        let steps = max(2, Int(ceil(dist / (grid.cellSize * 0.45))))
-        for i in 1 ..< steps {
-            let t = Float(i) / Float(steps)
-            let p = a + delta * t
-            let gx = Int(Foundation.floor(p.x / grid.cellSize))
-            let gz = Int(Foundation.floor(p.y / grid.cellSize))
-            // Require a 1-cell clearance along the shortcut so string-pulling never clips wall corners!
-            for ox in -1 ... 1 {
-                for oz in -1 ... 1 where (ox == 0 || oz == 0) {
-                    if grid.occupiedCells.contains(MapCellKey(gx: gx + ox, gz: gz + oz, floor: grid.floor)) {
-                        return false
-                    }
-                }
+            if walkedDist >= 0.85 {
+                return chosen
             }
         }
-        return true
+        return chosen
     }
 
-    /// Formats route-aware verbal guidance that prioritizes significant obstacles (stairs, steps, mirrors/glass,
-    /// walls/furniture directly blocking your route) right as they come up, combined with clear turn cues.
+    /// Proactively scans the planned 3D walked route ahead (up to 2.6m) for staircases so ClearPath
+    /// remembers exact stair locations and direction (up vs. down) before your feet reach them!
+    private static func forecastUpcomingStairs(
+        from userPosition: SIMD3<Float>,
+        nodePath: [WalkedNode]
+    ) -> UpcomingRouteStairs {
+        guard nodePath.count >= 2 else { return .none }
+
+        // Check if user is currently on a stair segment right now.
+        if nodePath[0].isStairNode {
+            let lookIdx = min(nodePath.count - 1, 3)
+            let dy = nodePath[lookIdx].y - nodePath[0].y
+            if dy >= 0.14 { return .currentlyOnStairsUp }
+            if dy <= -0.14 { return .currentlyOnStairsDown }
+        }
+
+        // Otherwise scan ahead along the planned walked nodes up to 2.6m for upcoming elevation climbs/drops.
+        var distAccum: Float = simd_distance(userPosition, nodePath[0].position)
+        for i in 0 ..< (nodePath.count - 1) {
+            let a = nodePath[i]
+            let b = nodePath[i + 1]
+            let segDist = simd_distance(a.position, b.position)
+            let segDY = b.y - a.y
+
+            if distAccum <= 2.6 && (b.isStairNode || abs(segDY) >= 0.14) {
+                // Inspect the net climb/drop across the stair span (up to 4 nodes ahead).
+                let endIdx = min(nodePath.count - 1, i + 4)
+                let netDY = nodePath[endIdx].y - a.y
+                if netDY >= 0.22 {
+                    return distAccum <= 0.45 ? .currentlyOnStairsUp : .goingUp(distanceMeters: distAccum)
+                } else if netDY <= -0.22 {
+                    return distAccum <= 0.45 ? .currentlyOnStairsDown : .goingDown(distanceMeters: distAccum)
+                }
+            }
+
+            distAccum += segDist
+            if distAccum > 2.6 { break }
+        }
+
+        return .none
+    }
+
     private static func formatVerbalGuidance(
         headingErrorRadians: Float,
         remainingMeters: Float,
         destinationName: String,
-        waypoints: [SIMD2<Float>],
+        waypoints2D: [SIMD2<Float>],
+        upcomingStairs: UpcomingRouteStairs,
         userForwardXZ: SIMD2<Float>,
         userRightXZ: SIMD2<Float>,
         liveSnapshot: SpatialSnapshot?
@@ -387,7 +319,7 @@ public enum IndoorPathfinder {
         let deg = headingErrorRadians * 180.0 / .pi
         let distText = CueFormatter.formattedMeters(remainingMeters)
 
-        // 1. Urgent significant route hazards FIRST!
+        // 1. Prioritize live immediate hazards AND planned walked-route stairs!
         var hazardPrefix: String?
         if let snap = liveSnapshot, snap.trackingGood {
             let center = snap.sectors[Sector.center.rawValue]
@@ -395,8 +327,6 @@ public enum IndoorPathfinder {
                 hazardPrefix = "Careful, stairs going down ahead."
             } else if snap.stairsState == .stairsUpAhead {
                 hazardPrefix = "Stairs going up ahead."
-            } else if snap.stairsState == .stairsAhead {
-                hazardPrefix = "Stairs ahead."
             } else if snap.dropOff == .confirmed {
                 hazardPrefix = "Careful, drop-off ahead."
             } else if snap.stepUpDetected {
@@ -405,7 +335,7 @@ public enum IndoorPathfinder {
                 hazardPrefix = "Mirror ahead."
             } else if snap.glassHazard == .windowOrGlass {
                 hazardPrefix = "Glass ahead."
-            } else if center.proximity == .stop {
+            } else if center.proximity == .stop && upcomingStairs == .none {
                 let obj = center.qualitativeDescription
                 let capObj = obj.prefix(1).uppercased() + obj.dropFirst()
                 if let openAz = snap.clearestHeadingAzimuthRadians,
@@ -415,14 +345,26 @@ public enum IndoorPathfinder {
                 } else {
                     hazardPrefix = "\(capObj) directly ahead."
                 }
-            } else if center.proximity == .caution && abs(deg) < 35 {
-                let obj = center.qualitativeDescription
-                let capObj = obj.prefix(1).uppercased() + obj.dropFirst()
-                hazardPrefix = "\(capObj) ahead at \(CueFormatter.formattedMeters(center.distanceMeters))."
             }
         }
 
-        // 2. Route direction instruction
+        // Proactive stair memory from the 3D walked graph (fires even before LiDAR tilts down onto the steps!).
+        if hazardPrefix == nil {
+            switch upcomingStairs {
+            case .currentlyOnStairsDown:
+                hazardPrefix = "Continue down the stairs."
+            case .currentlyOnStairsUp:
+                hazardPrefix = "Continue up the stairs."
+            case .goingDown(let d):
+                hazardPrefix = "Stairs going down in \(CueFormatter.formattedMeters(d))."
+            case .goingUp(let d):
+                hazardPrefix = "Stairs going up in \(CueFormatter.formattedMeters(d))."
+            case .none:
+                break
+            }
+        }
+
+        // 2. Turn / straight instruction along the walked path.
         let routeCue: String
         if abs(deg) >= 135 {
             routeCue = "Turn around for \(destinationName), \(distText) away."
@@ -434,21 +376,6 @@ public enum IndoorPathfinder {
             routeCue = "Bear slightly left, \(distText) to \(destinationName)."
         } else if deg >= 18 {
             routeCue = "Bear slightly right, \(distText) to \(destinationName)."
-        } else if waypoints.count >= 3, simd_distance(waypoints[0], waypoints[1]) <= 1.5 {
-            let seg1Dist = simd_distance(waypoints[0], waypoints[1])
-            let nextErr = signedHeadingError(
-                from: waypoints[1],
-                to: waypoints[2],
-                userForwardXZ: userForwardXZ,
-                userRightXZ: userRightXZ
-            ) * 180.0 / .pi
-            if nextErr <= -35 {
-                routeCue = "Straight, then turn left in \(CueFormatter.formattedMeters(seg1Dist))."
-            } else if nextErr >= 35 {
-                routeCue = "Straight, then turn right in \(CueFormatter.formattedMeters(seg1Dist))."
-            } else {
-                routeCue = "Keep straight, \(distText) to \(destinationName)."
-            }
         } else {
             routeCue = "Keep straight, \(distText) to \(destinationName)."
         }

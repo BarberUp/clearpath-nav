@@ -93,7 +93,7 @@ struct EnvironmentMapView: View {
                 context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(color))
             }
 
-            // 4. Walked breadcrumb path
+            // 4. Walked breadcrumb path & learned staircase markers
             if map.pathPoints.count >= 2 {
                 var trail = Path()
                 let first = worldToScreen(map.pathPoints[0].x, map.pathPoints[0].y)
@@ -106,6 +106,17 @@ struct EnvironmentMapView: View {
                     with: .color(Color.mint.opacity(0.55)),
                     style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
                 )
+            }
+
+            // Highlight walked stair nodes in warm gold so you can see where stairs connect floors
+            for stairPt in map.stairPoints {
+                let pt = worldToScreen(stairPt.x, stairPt.y)
+                guard pt.x >= -20, pt.x <= size.width + 20,
+                      pt.y >= -20, pt.y <= size.height + 20 else { continue }
+                var dot = Path()
+                dot.addEllipse(in: CGRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10))
+                context.fill(dot, with: .color(Color.yellow.opacity(0.85)))
+                context.stroke(dot, with: .color(.black), lineWidth: 1)
             }
 
             // 5. Camera 90° field-of-view cone from user position

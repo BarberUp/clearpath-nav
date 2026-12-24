@@ -77,6 +77,7 @@ public struct MapRenderSnapshot: Sendable {
     public let occupiedCells: [MapCell]
     public let freeCells: [MapCellKey]
     public let pathPoints: [SIMD2<Float>]
+    public let stairPoints: [SIMD2<Float>]
     public let objects: [MappedObject]
     public let pins: [SavedPin]
     public let userPositionXZ: SIMD2<Float>
@@ -89,6 +90,7 @@ public struct MapRenderSnapshot: Sendable {
         occupiedCells: [],
         freeCells: [],
         pathPoints: [],
+        stairPoints: [],
         objects: [],
         pins: [],
         userPositionXZ: SIMD2<Float>(0, 0),
@@ -115,6 +117,7 @@ public final class EnvironmentMapStore {
         let cells: [PersistedCell]
         let objects: [MappedObject]
         let pins: [SavedPin]?
+        let walkedNodes: [WalkedNode]?
     }
 
     private struct PersistedCell: Codable {
@@ -128,6 +131,8 @@ public final class EnvironmentMapStore {
     private let lock = NSRecursiveLock()
     private var cells: [MapCellKey: CellRecord] = [:]
     private var pathByFloor: [Int: [SIMD2<Float>]] = [:]
+    private var walkedNodes: [WalkedNode] = []
+    private var lastWalkedNodeID: Int?
     private var objects: [MappedObject] = []
     private var pins: [SavedPin] = []
 
@@ -164,6 +169,8 @@ public final class EnvironmentMapStore {
         lock.lock()
         cells.removeAll()
         pathByFloor.removeAll()
+        walkedNodes.removeAll()
+        lastWalkedNodeID = nil
         objects.removeAll()
         pins.removeAll()
         lastUserPosXZ = SIMD2<Float>(0, 0)
@@ -176,9 +183,11 @@ public final class EnvironmentMapStore {
     @discardableResult
     public func addPin(name: String, at position: SIMD3<Float>, floor: Int) -> SavedPin {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pin = SavedPin(name: trimmed.isEmpty ? "Pin \(pins.count + 1)" : trimmed, position: position, floor: floor)
         lock.lock()
+        let pin = SavedPin(name: trimmed.isEmpty ? "Pin \(pins.count + 1)" : trimmed, position: position, floor: floor)
         pins.append(pin)
+        // Anchor a walked graph node right at the pin so every dropped pin is guaranteed reachable on the walked graph.
+        recordWalkedPositionLocked(position, floorLevel: floor, isOnStairs: false, forceInsert: true)
         lock.unlock()
         return pin
     }
@@ -195,6 +204,12 @@ public final class EnvironmentMapStore {
         return pins
     }
 
+    public func walkedGraph() -> [WalkedNode] {
+        lock.lock()
+        defer { lock.unlock() }
+        return walkedNodes
+    }
+
     public func pathfindingGrid(forFloor floor: Int) -> PathfindingGrid {
         lock.lock()
         defer { lock.unlock() }
@@ -205,12 +220,14 @@ public final class EnvironmentMapStore {
         return PathfindingGrid(cellSize: cellSize, occupiedCells: occupied, floor: floor)
     }
 
-    /// Integrates LiDAR rays into the log-odds 2D map, carving free space and excluding people.
+    /// Integrates LiDAR rays into the log-odds 2D map, builds the 3D walked-path navigation graph,
+    /// carves free space, and strictly excludes people.
     public func ingestFrame(
         worldPoints: [SIMD3<Float>],
         basis: CameraHeadingBasis,
         floorY: Float,
         floorLevel: Int = 0,
+        isOnStairs: Bool = false,
         detectedPeople: [DetectedPerson] = [],
         hardnessForPoint: ((SIMD3<Float>) -> SurfaceHardness)? = nil
     ) {
@@ -225,6 +242,10 @@ public final class EnvironmentMapStore {
         lastUserForwardXZ = forwardXZ
         lastUserRightXZ = rightXZ
         currentFloor = floorLevel
+
+        // Record 3D walked-path topological node (with stair tagging & loop-closure).
+        let footPos = SIMD3<Float>(userXZ.x, floorY, userXZ.y)
+        recordWalkedPositionLocked(footPos, floorLevel: floorLevel, isOnStairs: isOnStairs, forceInsert: false)
 
         // Append breadcrumb every 0.22m walked on this floor.
         var floorTrail = pathByFloor[floorLevel] ?? []
@@ -523,6 +544,9 @@ public final class EnvironmentMapStore {
 
         let visibleObjects = objects.filter { $0.floor == currentFloor && ($0.isUserCorrected || $0.seenCount >= 2) }
         let visiblePins = pins.filter { $0.floor == currentFloor }
+        let visibleStairs = walkedNodes
+            .filter { $0.isStairNode && abs($0.floor - currentFloor) <= 1 }
+            .map { $0.positionXZ }
 
         return MapRenderSnapshot(
             cellSize: cellSize,
@@ -530,6 +554,7 @@ public final class EnvironmentMapStore {
             occupiedCells: occupied,
             freeCells: free,
             pathPoints: pathByFloor[currentFloor] ?? [],
+            stairPoints: visibleStairs,
             objects: visibleObjects,
             pins: visiblePins,
             userPositionXZ: lastUserPosXZ,
@@ -543,7 +568,13 @@ public final class EnvironmentMapStore {
         let persistedCells = cells.map {
             PersistedCell(gx: $0.key.gx, gz: $0.key.gz, floor: $0.key.floor, kind: $0.value.kind, logOdds: $0.value.logOdds)
         }
-        let payload = PersistedPayload(cellSize: cellSize, cells: persistedCells, objects: objects, pins: pins)
+        let payload = PersistedPayload(
+            cellSize: cellSize,
+            cells: persistedCells,
+            objects: objects,
+            pins: pins,
+            walkedNodes: walkedNodes
+        )
         lock.unlock()
         return try? JSONEncoder().encode(payload)
     }
@@ -559,8 +590,105 @@ public final class EnvironmentMapStore {
         }
         objects = payload.objects
         pins = payload.pins ?? []
+        walkedNodes = payload.walkedNodes ?? []
+        lastWalkedNodeID = walkedNodes.last?.id
         lock.unlock()
         return true
+    }
+
+    /// Appends a 3D walked-path node every ~0.35m walked (or ~0.16m climbed/descended), tags stairs automatically,
+    /// and closes loops with earlier walked nodes within 0.90m (when no scanned wall blocks the connection).
+    private func recordWalkedPositionLocked(
+        _ pos: SIMD3<Float>,
+        floorLevel: Int,
+        isOnStairs: Bool,
+        forceInsert: Bool
+    ) {
+        if walkedNodes.isEmpty {
+            walkedNodes.append(WalkedNode(id: 0, position: pos, floor: floorLevel, isStairNode: isOnStairs))
+            lastWalkedNodeID = 0
+            return
+        }
+
+        let prevID = lastWalkedNodeID ?? (walkedNodes.count - 1)
+        let prev = walkedNodes[prevID]
+        let horizDist = hypot(pos.x - prev.x, pos.z - prev.z)
+        let vertDelta = abs(pos.y - prev.y)
+
+        if !forceInsert {
+            // If we walked back right next to an already-existing node (not prev), switch anchor without duplicating nodes!
+            if horizDist < 0.35 && vertDelta < 0.16 {
+                return
+            }
+            if let closeExisting = walkedNodes.first(where: { node in
+                node.id != prevID
+                    && hypot(node.x - pos.x, node.z - pos.z) <= 0.28
+                    && abs(node.y - pos.y) <= 0.22
+                    && !hasOccupiedWallBetweenLocked(prev.positionXZ, node.positionXZ, floor: floorLevel)
+            }) {
+                connectNodesLocked(prevID, closeExisting.id)
+                lastWalkedNodeID = closeExisting.id
+                return
+            }
+        } else if horizDist < 0.15 && vertDelta < 0.12 {
+            return
+        }
+
+        guard walkedNodes.count < 4_000 else { return }
+
+        let steppedStairs = isOnStairs || vertDelta >= 0.15 || (horizDist > 0.10 && (vertDelta / horizDist) >= 0.24)
+        let newID = walkedNodes.count
+        let newNode = WalkedNode(id: newID, position: pos, floor: floorLevel, isStairNode: steppedStairs)
+        walkedNodes.append(newNode)
+
+        // Connect sequentially to previous walked node (unless tracking jumped absurdly > 2.5m in one frame).
+        if horizDist <= 2.5 && vertDelta <= 1.2 {
+            connectNodesLocked(prevID, newID)
+            if steppedStairs {
+                walkedNodes[prevID].isStairNode = true
+            }
+        }
+
+        // Loop closure: connect to any earlier walked node within 0.90m horizontally & 0.35m vertically with no wall between.
+        let newXZ = SIMD2<Float>(pos.x, pos.z)
+        for j in 0 ..< newID where j != prevID {
+            let candidate = walkedNodes[j]
+            let h = hypot(candidate.x - pos.x, candidate.z - pos.z)
+            let v = abs(candidate.y - pos.y)
+            guard h <= 0.90, v <= 0.35 else { continue }
+            guard walkedNodes[newID].neighbors.count < 8, candidate.neighbors.count < 8 else { continue }
+            if !hasOccupiedWallBetweenLocked(candidate.positionXZ, newXZ, floor: floorLevel) {
+                connectNodesLocked(j, newID)
+            }
+        }
+
+        lastWalkedNodeID = newID
+    }
+
+    private func connectNodesLocked(_ a: Int, _ b: Int) {
+        guard a != b, a >= 0, a < walkedNodes.count, b >= 0, b < walkedNodes.count else { return }
+        if !walkedNodes[a].neighbors.contains(b) {
+            walkedNodes[a].neighbors.append(b)
+        }
+        if !walkedNodes[b].neighbors.contains(a) {
+            walkedNodes[b].neighbors.append(a)
+        }
+    }
+
+    private func hasOccupiedWallBetweenLocked(_ a: SIMD2<Float>, _ b: SIMD2<Float>, floor: Int) -> Bool {
+        let delta = b - a
+        let dist = simd_length(delta)
+        guard dist > 0.12 else { return false }
+        let steps = max(2, Int(ceil(dist / (cellSize * 0.5))))
+        for i in 1 ..< steps {
+            let t = Float(i) / Float(steps)
+            let p = a + delta * t
+            let key = cellKey(x: p.x, z: p.y, floor: floor)
+            if let rec = cells[key], rec.logOdds >= 3 && rec.kind != .free {
+                return true
+            }
+        }
+        return false
     }
 
     private func cellKey(x: Float, z: Float, floor floorLevel: Int) -> MapCellKey {

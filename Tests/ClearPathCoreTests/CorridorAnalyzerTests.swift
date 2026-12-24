@@ -199,46 +199,83 @@ final class CorridorAnalyzerTests: XCTestCase {
         XCTAssertEqual(snap.stairsState, .stairsAhead)
     }
 
-    func testIndoorAStarRoutesAroundWallThroughDoorwayAndComputesHeadingError() {
-        let cellSize: Float = 0.20
-        // Build a wall across z = -1.0m from x = -2.0m to +2.0m, leaving a doorway gap at x = +1.0m..+1.6m.
-        var occupied = Set<MapCellKey>()
-        for gx in -10 ... 10 {
-            if gx >= 5 && gx <= 8 { continue } // Doorway opening
-            occupied.insert(MapCellKey(gx: gx, gz: -5, floor: 0))
+    func testWalkedPathRoutingNeverCutsThroughUnscannedWallsAndFollowsMultiFloorStairs() {
+        let store = EnvironmentMapStore(cellSize: 0.16)
+
+        // Simulate walking:
+        // 1. Start downstairs at (0, 0, 0) -> walk East along hallway to (2.0, 0, 0) -> bottom of stairs
+        // 2. Climb stairs North from (2.0, 0, 0) up to (2.0, 2.4, -3.0)
+        // 3. Walk West upstairs to (0.0, 2.4, -3.0) and drop an upstairs "Bedroom" pin!
+        // Notice: there is NO wall scanned between (0, 0, 0) and (0, 0, -3.0), yet walked-path routing
+        // MUST route East to the stairs, UP the stairs, and West — NEVER through unscanned space!
+        let walkSteps: [(SIMD3<Float>, Int)] = [
+            (SIMD3<Float>(0.0, 0.0, 0.0), 0),
+            (SIMD3<Float>(0.5, 0.0, 0.0), 0),
+            (SIMD3<Float>(1.0, 0.0, 0.0), 0),
+            (SIMD3<Float>(1.5, 0.0, 0.0), 0),
+            (SIMD3<Float>(2.0, 0.0, 0.0), 0),
+            // Climbing stairs North
+            (SIMD3<Float>(2.0, 0.4, -0.5), 0),
+            (SIMD3<Float>(2.0, 0.8, -1.0), 0),
+            (SIMD3<Float>(2.0, 1.2, -1.5), 0),
+            (SIMD3<Float>(2.0, 1.6, -2.0), 1),
+            (SIMD3<Float>(2.0, 2.0, -2.5), 1),
+            (SIMD3<Float>(2.0, 2.4, -3.0), 1),
+            // Upstairs hallway West back over x = 0
+            (SIMD3<Float>(1.5, 2.4, -3.0), 1),
+            (SIMD3<Float>(1.0, 2.4, -3.0), 1),
+            (SIMD3<Float>(0.5, 2.4, -3.0), 1),
+            (SIMD3<Float>(0.0, 2.4, -3.0), 1)
+        ]
+
+        for (footPos, fl) in walkSteps {
+            let basis = makeLevelBasis(position: SIMD3<Float>(footPos.x, footPos.y + 1.2, footPos.z))
+            store.ingestFrame(worldPoints: [], basis: basis, floorY: footPos.y, floorLevel: fl)
         }
-        let grid = PathfindingGrid(cellSize: cellSize, occupiedCells: occupied, floor: 0)
-        let kitchenPin = SavedPin(name: "Kitchen", position: SIMD3<Float>(0.0, 0.0, -2.0), floor: 0)
 
-        // Start at (0, 0) facing straight North (0, -1); must route RIGHT toward the doorway!
-        let nav = IndoorPathfinder.planRoute(
-            from: SIMD2<Float>(0, 0),
+        let upstairsPin = store.addPin(name: "Bedroom", at: SIMD3<Float>(0.0, 2.4, -3.0), floor: 1)
+        let walkedNodes = store.walkedGraph()
+        XCTAssertTrue(walkedNodes.contains(where: { $0.isStairNode }), "Climbing nodes must auto-tag as stairs")
+
+        // A. Standing downstairs at (0, 0, -3.0) DIRECTLY UNDERNEATH the upstairs pin must NOT falsely arrive!
+        let navBelow = IndoorPathfinder.planWalkedRoute(
+            from: SIMD3<Float>(0.0, 0.0, 0.0),
             userForwardXZ: SIMD2<Float>(0, -1),
             userRightXZ: SIMD2<Float>(1, 0),
-            to: kitchenPin,
-            grid: grid
+            to: upstairsPin,
+            walkedNodes: walkedNodes
         )
+        XCTAssertFalse(navBelow.hasArrived)
+        // Must steer RIGHT (+X) toward the walked hallway & stairs, NOT straight ahead (-Z) through unscanned space!
+        XCTAssertGreaterThan(navBelow.headingErrorRadians, 0.5, "Must follow walked path East toward stairs, not cut straight North")
 
-        XCTAssertFalse(nav.hasArrived)
-        XCTAssertGreaterThan(nav.waypoints.count, 2, "Path should bend around the wall through the doorway")
-        XCTAssertGreaterThan(nav.headingErrorRadians, 0.1, "First waypoint toward right-side doorway should be to user's RIGHT (+radians)")
-        XCTAssertFalse(nav.isOnHeading)
-
-        // Standing within 0.5m of the pin triggers arrival!
-        let arrivedNav = IndoorPathfinder.planRoute(
-            from: SIMD2<Float>(0.0, -1.6),
-            userForwardXZ: SIMD2<Float>(0, -1),
-            userRightXZ: SIMD2<Float>(1, 0),
-            to: kitchenPin,
-            grid: grid
+        // B. Approaching the bottom of the stairs at (1.5, 0.0, 0.0) proactively announces upcoming stairs UP!
+        let navNearStairs = IndoorPathfinder.planWalkedRoute(
+            from: SIMD3<Float>(1.5, 0.0, 0.0),
+            userForwardXZ: SIMD2<Float>(1, 0),
+            userRightXZ: SIMD2<Float>(0, 1),
+            to: upstairsPin,
+            walkedNodes: walkedNodes
         )
-        XCTAssertTrue(arrivedNav.hasArrived)
-        XCTAssertTrue(arrivedNav.isOnHeading)
+        if case .goingUp = navNearStairs.upcomingStairs {
+            // Expected!
+        } else {
+            XCTFail("Expected proactive .goingUp stairs forecast near bottom of stairs, got \(navNearStairs.upcomingStairs)")
+        }
+        XCTAssertTrue(navNearStairs.verbalInstruction.lowercased().contains("stairs going up"))
+
+        // C. Standing upstairs within 0.5m of the pin triggers true 3D arrival!
+        let navArrived = IndoorPathfinder.planWalkedRoute(
+            from: SIMD3<Float>(0.3, 2.4, -3.0),
+            userForwardXZ: SIMD2<Float>(-1, 0),
+            userRightXZ: SIMD2<Float>(0, -1),
+            to: upstairsPin,
+            walkedNodes: walkedNodes
+        )
+        XCTAssertTrue(navArrived.hasArrived)
     }
 
     func testPortraitSceneKitCameraTransformMatchesPhoneRightUpForward() {
-        // ARKit landscape-right transform for an upright portrait iPhone facing -Z:
-        // cam +X -> world -Y (down), cam +Y -> world +X (right), cam +Z -> world +Z (back)
         let arkitTransform = simd_float4x4(columns: (
             SIMD4<Float>(0, -1, 0, 0),
             SIMD4<Float>(1, 0, 0, 0),
@@ -247,7 +284,6 @@ final class CorridorAnalyzerTests: XCTestCase {
         ))
 
         let scnTransform = IndoorPathfinder.portraitSceneKitCameraTransform(from: arkitTransform)
-        // SceneKit portrait +X must point world +X (Right), +Y must point world +Y (Up), -Z must point world -Z (Forward)
         let right = scnTransform * SIMD4<Float>(1, 0, 0, 0)
         let up = scnTransform * SIMD4<Float>(0, 1, 0, 0)
         let forward = scnTransform * SIMD4<Float>(0, 0, -1, 0)
@@ -256,12 +292,11 @@ final class CorridorAnalyzerTests: XCTestCase {
         XCTAssertEqual(forward.z, -1, accuracy: 0.001)
     }
 
-    func testVerbalNavigationAnnouncesStairsAndSignificantHazardsAlongRoute() {
+    func testVerbalNavigationAnnouncesLiveStairsAlongRoute() {
         let analyzer = CorridorAnalyzer()
         analyzer.updateFloorPlaneY(0.0, isExplicitFloor: true, cameraY: 1.25)
         let basis = makeLevelBasis(position: SIMD3<Float>(0, 1.25, 0))
 
-        // Build descending stairs ahead
         var stairPoints: [SIMD3<Float>] = []
         for step in 0 ..< 6 {
             let z = -(0.65 + Float(step) * 0.30)
@@ -275,16 +310,19 @@ final class CorridorAnalyzerTests: XCTestCase {
             snap = analyzer.analyze(worldPoints: stairPoints, basis: basis, timestamp: Double(i) * 0.1)
         }
 
-        let grid = PathfindingGrid(cellSize: 0.16, occupiedCells: [], floor: 0)
+        let nodes = [
+            WalkedNode(id: 0, position: SIMD3<Float>(0, 0, 0), floor: 0, neighbors: [1]),
+            WalkedNode(id: 1, position: SIMD3<Float>(0, 0, -4.0), floor: 0, neighbors: [0])
+        ]
         let pin = SavedPin(name: "Downstairs", position: SIMD3<Float>(0, 0, -4.0), floor: 0)
-        let nav = IndoorPathfinder.planRoute(
-            from: SIMD2<Float>(0, 0),
+        let nav = IndoorPathfinder.planWalkedRoute(
+            from: SIMD3<Float>(0, 0, 0),
             userForwardXZ: SIMD2<Float>(0, -1),
             userRightXZ: SIMD2<Float>(1, 0),
             to: pin,
-            grid: grid,
+            walkedNodes: nodes,
             liveSnapshot: snap
         )
-        XCTAssertTrue(nav.verbalInstruction.lowercased().contains("stairs going down"), "Verbal nav must announce stairs along the route")
+        XCTAssertTrue(nav.verbalInstruction.lowercased().contains("stairs going down"))
     }
 }

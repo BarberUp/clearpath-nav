@@ -272,34 +272,77 @@ public struct SavedPin: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum UpcomingRouteStairs: Equatable, Sendable {
+    case none
+    case goingUp(distanceMeters: Float)
+    case goingDown(distanceMeters: Float)
+    case currentlyOnStairsUp
+    case currentlyOnStairsDown
+}
+
+public struct WalkedNode: Codable, Equatable, Sendable {
+    public let id: Int
+    public var x: Float
+    public var y: Float
+    public var z: Float
+    public var floor: Int
+    public var isStairNode: Bool
+    public var neighbors: [Int]
+
+    public var position: SIMD3<Float> { SIMD3<Float>(x, y, z) }
+    public var positionXZ: SIMD2<Float> { SIMD2<Float>(x, z) }
+
+    public init(
+        id: Int,
+        position: SIMD3<Float>,
+        floor: Int,
+        isStairNode: Bool = false,
+        neighbors: [Int] = []
+    ) {
+        self.id = id
+        self.x = position.x
+        self.y = position.y
+        self.z = position.z
+        self.floor = floor
+        self.isStairNode = isStairNode
+        self.neighbors = neighbors
+    }
+}
+
 public struct ActiveNavigationState: Sendable {
     public let destination: SavedPin
     public let waypoints: [SIMD2<Float>]
+    public let waypoints3D: [SIMD3<Float>]
     public let remainingDistanceMeters: Float
     /// Signed heading error in radians relative to user's forward direction:
     /// negative = target is to your LEFT, positive = target is to your RIGHT, 0 = dead ahead.
     public let headingErrorRadians: Float
     public let nextWaypoint: SIMD2<Float>
     public let isOnHeading: Bool
+    public let upcomingStairs: UpcomingRouteStairs
     public let verbalInstruction: String
     public let hasArrived: Bool
 
     public init(
         destination: SavedPin,
         waypoints: [SIMD2<Float>],
+        waypoints3D: [SIMD3<Float>] = [],
         remainingDistanceMeters: Float,
         headingErrorRadians: Float,
         nextWaypoint: SIMD2<Float>,
         isOnHeading: Bool,
+        upcomingStairs: UpcomingRouteStairs = .none,
         verbalInstruction: String,
         hasArrived: Bool
     ) {
         self.destination = destination
         self.waypoints = waypoints
+        self.waypoints3D = waypoints3D
         self.remainingDistanceMeters = remainingDistanceMeters
         self.headingErrorRadians = headingErrorRadians
         self.nextWaypoint = nextWaypoint
         self.isOnHeading = isOnHeading
+        self.upcomingStairs = upcomingStairs
         self.verbalInstruction = verbalInstruction
         self.hasArrived = hasArrived
     }

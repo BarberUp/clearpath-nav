@@ -381,6 +381,12 @@ struct ContentView: View {
                 Text("\(headingText) · \(coordinator.navigationAudioMode.displayName) (swipe L/R)")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(nav.isOnHeading ? .green : .cyan)
+
+                if nav.upcomingStairs != .none {
+                    Text(upcomingStairsLabel(nav.upcomingStairs))
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.yellow)
+                }
             }
             Spacer()
             Button {
@@ -520,6 +526,16 @@ struct ContentView: View {
                     .background(coordinator.isPaused ? Color.green : Color.orange, in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.black)
             }
+        }
+    }
+
+    private func upcomingStairsLabel(_ state: UpcomingRouteStairs) -> String {
+        switch state {
+        case .none: return ""
+        case .goingUp(let d): return "STAIRS UP in \(String(format: "%.1fm", d))"
+        case .goingDown(let d): return "STAIRS DOWN in \(String(format: "%.1fm", d))"
+        case .currentlyOnStairsUp: return "ON STAIRS (GOING UP)"
+        case .currentlyOnStairsDown: return "ON STAIRS (GOING DOWN)"
         }
     }
 

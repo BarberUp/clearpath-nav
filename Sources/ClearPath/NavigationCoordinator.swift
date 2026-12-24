@@ -69,8 +69,8 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
         mapStore.allPins()
     }
 
-    func pathfindingGrid(forFloor floor: Int) -> PathfindingGrid {
-        mapStore.pathfindingGrid(forFloor: floor)
+    func walkedGraph() -> [WalkedNode] {
+        mapStore.walkedGraph()
     }
 
     func resetFloorCalibration() {
@@ -274,6 +274,7 @@ private final class LiDARSessionProcessor: NSObject, ARSessionDelegate {
                 basis: basis,
                 floorY: floorY,
                 floorLevel: snapshot.floorLevel,
+                isOnStairs: snapshot.stairsState != .none,
                 detectedPeople: detectedPeople,
                 hardnessForPoint: { [weak self] pt in
                     guard let self else { return .unknown }
@@ -455,6 +456,7 @@ final class NavigationCoordinator: ObservableObject {
     private var lastNavPlanTime: TimeInterval = 0
     private var lastVerbalNavTime: TimeInterval = 0
     private var lastVerbalNavCue: String = ""
+    private var lastRouteStairAlertTime: TimeInterval = 0
 
     private var mapJSONURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -866,13 +868,17 @@ final class NavigationCoordinator: ObservableObject {
         lastVerbalNavTime = 0
         lastVerbalNavCue = ""
 
-        let grid = processor.pathfindingGrid(forFloor: pin.floor)
-        let state = IndoorPathfinder.planRoute(
-            from: snapshot.userPositionXZ,
+        let userPos3D = SIMD3<Float>(
+            snapshot.userPositionXZ.x,
+            snapshot.estimatedFloorY ?? 0.0,
+            snapshot.userPositionXZ.y
+        )
+        let state = IndoorPathfinder.planWalkedRoute(
+            from: userPos3D,
             userForwardXZ: snapshot.userForwardXZ,
             userRightXZ: snapshot.userRightXZ,
             to: pin,
-            grid: grid,
+            walkedNodes: processor.walkedGraph(),
             liveSnapshot: snapshot
         )
         activeNavigation = state
@@ -912,18 +918,22 @@ final class NavigationCoordinator: ObservableObject {
             return
         }
 
-        // Update live A* pin navigation (~4 Hz re-plan, smooth 16 Hz heading every frame).
+        // Update live 3D walked-path navigation (~4 Hz re-plan, smooth 16 Hz heading every frame).
         if let dest = destinationPin, newSnapshot.trackingGood {
             let now = newSnapshot.timestamp
+            let userPos3D = SIMD3<Float>(
+                newSnapshot.userPositionXZ.x,
+                newSnapshot.estimatedFloorY ?? 0.0,
+                newSnapshot.userPositionXZ.y
+            )
             if activeNavigation == nil || now - lastNavPlanTime >= 0.25 {
                 lastNavPlanTime = now
-                let grid = processor.pathfindingGrid(forFloor: dest.floor)
-                let updated = IndoorPathfinder.planRoute(
-                    from: newSnapshot.userPositionXZ,
+                let updated = IndoorPathfinder.planWalkedRoute(
+                    from: userPos3D,
                     userForwardXZ: newSnapshot.userForwardXZ,
                     userRightXZ: newSnapshot.userRightXZ,
                     to: dest,
-                    grid: grid,
+                    walkedNodes: processor.walkedGraph(),
                     liveSnapshot: newSnapshot
                 )
                 activeNavigation = updated
@@ -946,10 +956,12 @@ final class NavigationCoordinator: ObservableObject {
                 activeNavigation = ActiveNavigationState(
                     destination: current.destination,
                     waypoints: current.waypoints,
+                    waypoints3D: current.waypoints3D,
                     remainingDistanceMeters: current.remainingDistanceMeters,
                     headingErrorRadians: err,
                     nextWaypoint: current.nextWaypoint,
                     isOnHeading: onHeading,
+                    upcomingStairs: current.upcomingStairs,
                     verbalInstruction: current.verbalInstruction,
                     hasArrived: false
                 )
@@ -999,8 +1011,22 @@ final class NavigationCoordinator: ObservableObject {
                     environmentHardness: center.hardness,
                     enabled: !speakingNow
                 )
-                // Speak only critical safety hazards (stairs, drop-off, step, imminent wall stop) during tonal nav.
-                if newSnapshot.stairsState != .none
+                // Speak critical live safety hazards AND proactive walked-route upcoming stairs during tonal nav!
+                if nav.upcomingStairs != .none && !speakingNow && (newSnapshot.timestamp - lastRouteStairAlertTime >= 3.4) {
+                    lastRouteStairAlertTime = newSnapshot.timestamp
+                    switch nav.upcomingStairs {
+                    case .goingDown(let d):
+                        voiceGuide.speakImmediately("Stairs going down in \(CueFormatter.formattedMeters(d)).")
+                    case .goingUp(let d):
+                        voiceGuide.speakImmediately("Stairs going up in \(CueFormatter.formattedMeters(d)).")
+                    case .currentlyOnStairsDown:
+                        voiceGuide.speakImmediately("Continue down the stairs.")
+                    case .currentlyOnStairsUp:
+                        voiceGuide.speakImmediately("Continue up the stairs.")
+                    case .none:
+                        break
+                    }
+                } else if newSnapshot.stairsState != .none
                     || newSnapshot.dropOff == .confirmed
                     || newSnapshot.stepUpDetected
                     || newSnapshot.glassHazard != .none
